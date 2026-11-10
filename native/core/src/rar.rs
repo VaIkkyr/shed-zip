@@ -31,6 +31,7 @@ pub struct Entry {
     pub method: u32,
     pub dict: u64,
     pub volume: String,
+    pub continued: bool,
 }
 
 pub struct Opened {
@@ -219,6 +220,7 @@ fn header(h: &Handle) -> std::result::Result<Option<Entry>, c_int> {
         method: hd.method,
         dict: hd.dict_size as u64,
         volume: w(&hd.archive_name_w),
+        continued: hd.flags & u::RHDF_SPLITBEFORE != 0,
     }))
 }
 
@@ -382,4 +384,261 @@ pub fn extract_to(o: &Opened, out: &Path, progress: &Progress, stop: &AtomicBool
     }
     let _ = dirs;
     Ok(ExtractReport { files, bytes })
+}
+
+pub struct FreeReport {
+    pub files: u64,
+    pub bytes: u64,
+    pub deleted: usize,
+    pub resumed: bool,
+}
+
+struct Plan {
+    vols: Vec<PathBuf>,
+    names: Vec<String>,
+    dirs: Vec<bool>,
+    sizes: Vec<u64>,
+    start: Vec<usize>,
+    done: std::collections::HashSet<String>,
+    gone: std::collections::HashSet<usize>,
+}
+
+fn journal(out: &Path) -> PathBuf {
+    out.join(crate::names::JOURNAL_DIR).join("rar-parts.txt")
+}
+
+fn note(out: &Path, line: &str) -> Result<()> {
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(journal(out))?;
+    f.write_all(format!("{line}\n").as_bytes())?;
+    f.sync_all()?;
+    Ok(())
+}
+
+fn load(out: &Path) -> Result<Plan> {
+    let text = fs::read_to_string(journal(out))?;
+    let mut p = Plan { vols: Vec::new(), names: Vec::new(), dirs: Vec::new(), sizes: Vec::new(), start: Vec::new(), done: Default::default(), gone: Default::default() };
+    for line in text.lines() {
+        let f: Vec<&str> = line.splitn(5, '\t').collect();
+        match f.as_slice() {
+            ["vol", path] => p.vols.push(PathBuf::from(path)),
+            ["file", v, d, s, name] => {
+                p.start.push(v.parse().map_err(|_| err("the run's record is damaged"))?);
+                p.dirs.push(*d == "1");
+                p.sizes.push(s.parse().map_err(|_| err("the run's record is damaged"))?);
+                p.names.push(name.to_string());
+            }
+            ["done", name] => {
+                p.done.insert(name.to_string());
+            }
+            ["gone", v] => {
+                p.gone.insert(v.parse().map_err(|_| err("the run's record is damaged"))?);
+            }
+            _ => {}
+        }
+    }
+    if p.vols.is_empty() || p.names.is_empty() {
+        return Err(err("the run's record is empty"));
+    }
+    Ok(p)
+}
+
+pub fn has_run(out: &Path) -> bool {
+    journal(out).is_file()
+}
+
+pub fn can_free(o: &Opened) -> std::result::Result<(), &'static str> {
+    if !o.multi || volume_files(&o.first).len() < 2 {
+        return Err("it is one file: RAR's license forbids changing a RAR, so only a multi-part RAR can free space as it goes, part by part");
+    }
+    if o.solid {
+        return Err("it is a solid RAR: each part depends on the one before, so a stopped run could not carry on once a part is gone");
+    }
+    Ok(())
+}
+
+pub fn peak_need(o: &Opened) -> u64 {
+    let vols = volume_files(&o.first);
+    let vsize: Vec<u64> = vols.iter().map(|v| fs::metadata(v).map(|m| m.len()).unwrap_or(0)).collect();
+    let vix = |e: &Entry| vols.iter().position(|v| v == Path::new(&e.volume)).unwrap_or(0);
+    let (mut out, mut freed, mut peak, mut gone) = (0u64, 0u64, 0u64, 0usize);
+    for (i, e) in o.entries.iter().enumerate() {
+        out += e.size;
+        peak = peak.max(out.saturating_sub(freed));
+        let next = o.entries.get(i + 1).map(&vix).unwrap_or(vols.len());
+        while gone < next {
+            freed += vsize[gone];
+            gone += 1;
+        }
+    }
+    peak
+}
+
+pub fn volume_files(first: &Path) -> Vec<PathBuf> {
+    let name = first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let low = name.to_lowercase();
+    let mut v = vec![first.to_path_buf()];
+    if let Some(stem) = low.strip_suffix(".rar") {
+        if let Some(i) = stem.rfind(".part") {
+            let digits = &stem[i + 5..];
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                let start: usize = digits.parse().unwrap_or(1);
+                let mut n = start + 1;
+                loop {
+                    let cand = first.with_file_name(format!("{}.part{:0w$}.rar", &name[..i], n, w = digits.len()));
+                    if !cand.exists() {
+                        break;
+                    }
+                    v.push(cand);
+                    n += 1;
+                }
+                return v;
+            }
+        }
+        let mut n = 0;
+        loop {
+            let ext = if n < 100 { format!("r{n:02}") } else { format!("s{:02}", n - 100) };
+            let cand = first.with_extension(ext);
+            if !cand.exists() {
+                break;
+            }
+            v.push(cand);
+            n += 1;
+        }
+    }
+    v
+}
+pub fn extract_freeing(archive: &Path, out: &Path, progress: &Progress, stop: &AtomicBool, deleted: &dyn Fn(&Path)) -> Result<FreeReport> {
+    let resumed = has_run(out);
+    if !resumed {
+        let o = open(archive)?;
+        if !o.problems.is_empty() {
+            let list: Vec<String> = o.problems.iter().take(10).map(|p| format!("  {}: {}", p.name, p.error)).collect();
+            return Err(err(format!("the archive cannot be extracted safely ({} problems):\n{}", o.problems.len(), list.join("\n"))));
+        }
+        can_free(&o).map_err(err)?;
+        if out.exists() && fs::read_dir(out)?.next().is_some() {
+            return Err(err(format!("the output folder is not empty: {}", out.display())));
+        }
+        fs::create_dir_all(out.join(crate::names::JOURNAL_DIR))?;
+        let mut text = String::new();
+        let vols = volume_files(&o.first);
+        for v in &vols {
+            text.push_str(&format!("vol\t{}\n", v.display()));
+        }
+        for e in &o.entries {
+            let v = vols.iter().position(|x| x == Path::new(&e.volume)).ok_or_else(|| err(format!("{}: its part was not found next to the first part", e.name)))?;
+            text.push_str(&format!("file\t{v}\t{}\t{}\t{}\n", e.is_dir as u8, e.size, e.name));
+        }
+        let tmp = journal(out).with_extension("new");
+        fs::write(&tmp, text)?;
+        fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+        fs::rename(&tmp, journal(out))?;
+    }
+    let mut plan = load(out)?;
+    let order: std::collections::HashMap<String, usize> = plan.names.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
+    let first_left = (0..plan.vols.len()).find(|v| !plan.gone.contains(v) && plan.vols[*v].exists());
+    let mut report = FreeReport { files: 0, bytes: 0, deleted: 0, resumed };
+    let mut pending: Vec<usize> = Vec::new();
+    let retire = |plan: &mut Plan, upto: usize, pending: &mut Vec<usize>, report: &mut FreeReport| -> Result<()> {
+        for v in 0..upto.min(plan.vols.len()) {
+            if !plan.gone.contains(&v) && !pending.contains(&v) {
+                pending.push(v);
+            }
+        }
+        let mut keep = Vec::new();
+        for v in pending.drain(..) {
+            match fs::remove_file(&plan.vols[v]) {
+                Ok(()) => {
+                    note(out, &format!("gone\t{v}"))?;
+                    plan.gone.insert(v);
+                    report.deleted += 1;
+                    deleted(&plan.vols[v]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    note(out, &format!("gone\t{v}"))?;
+                    plan.gone.insert(v);
+                }
+                Err(_) => keep.push(v),
+            }
+        }
+        *pending = keep;
+        Ok(())
+    };
+    if let Some(start) = first_left {
+        let mut calls = Calls { missing: None, password: false, progress: Some(progress), stop: Some(stop) };
+        let (h, _) = open_handle(&plan.vols[start], u::RAR_OM_EXTRACT, &mut calls)?;
+        loop {
+            let e = match header(&h) {
+                Ok(Some(e)) => e,
+                Ok(None) => break,
+                Err(code) => {
+                    let why = match &calls.missing {
+                        Some(m) => format!("the part \"{}\" is missing", Path::new(m).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| m.clone())),
+                        None => code_text(code).to_string(),
+                    };
+                    return Err(err(format!("reading the RAR stopped: {why}")));
+                }
+            };
+            if stop.load(Relaxed) {
+                return Err(err(STOPPED));
+            }
+            let Some(&i) = order.get(&e.name) else {
+                return Err(err(format!("\"{}\" was not in the list read before (the archive changed?)", e.name)));
+            };
+            if e.continued || plan.done.contains(&e.name) {
+                process(&h, u::RAR_SKIP, None);
+                continue;
+            }
+            let parts = safe_parts(&e.name).map_err(|why| err(format!("{}: {why}", e.name)))?;
+            let mut target = out.to_path_buf();
+            for p in &parts {
+                target.push(p);
+            }
+            if e.is_dir {
+                fs::create_dir_all(&target)?;
+                process(&h, u::RAR_SKIP, None);
+            } else {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let r = process(&h, u::RAR_EXTRACT, Some(&target));
+                if stop.load(Relaxed) {
+                    let _ = fs::remove_file(&target);
+                    return Err(err(STOPPED));
+                }
+                if r != u::ERAR_SUCCESS {
+                    let _ = fs::remove_file(&target);
+                    let why = match &calls.missing {
+                        Some(m) => format!("the part \"{}\" is missing", Path::new(m).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| m.clone())),
+                        None => code_text(r).to_string(),
+                    };
+                    return Err(err(format!("{}: {why}", e.name)));
+                }
+                if !target.is_file() {
+                    return Err(err(format!("{}: unrar reported success but wrote no file", e.name)));
+                }
+                report.files += 1;
+                report.bytes += e.size;
+                progress.files.fetch_add(1, Relaxed);
+            }
+            note(out, &format!("done\t{}", e.name))?;
+            plan.done.insert(e.name.clone());
+            let next = plan.start.get(i + 1).copied().unwrap_or(plan.vols.len());
+            retire(&mut plan, next, &mut pending, &mut report)?;
+        }
+        drop(h);
+    }
+    let missing: Vec<&String> = plan.names.iter().enumerate().filter(|(i, n)| !plan.dirs[*i] && !plan.done.contains(*n)).map(|(_, n)| n).collect();
+    if !missing.is_empty() {
+        return Err(err(format!("{} files were not extracted (a part is missing?), the first: {}", missing.len(), missing[0])));
+    }
+    let all = plan.vols.len();
+    retire(&mut plan, all, &mut pending, &mut report)?;
+    if !pending.is_empty() {
+        return Err(err(format!("everything is out, but {} parts could not be deleted (in use?): run again to finish", pending.len())));
+    }
+    let _ = fs::remove_dir_all(out.join(crate::names::JOURNAL_DIR));
+    let _ = plan.sizes;
+    Ok(report)
 }

@@ -9,7 +9,6 @@ use crate::names::{collisions, safe_parts};
 use crate::{err, Result};
 use decode::{folder_reader, is_encrypted, unsupported, Ctx};
 use header::{parse_encoded, parse_header, parse_start, Header, Item, Start, K_ENCODED_HEADER, MAX_HEADER, START_LEN};
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -47,7 +46,7 @@ impl Opened {
     }
 }
 
-fn header_bytes(path: &Path, file: &File, size: u64, start: &Start) -> Result<(Vec<u8>, u64, u64, bool)> {
+fn header_bytes(path: &Path, file: &dyn crate::index::At, size: u64, start: &Start) -> Result<(Vec<u8>, u64, u64, bool)> {
     let at = START_LEN.checked_add(start.next_off).filter(|a| a.checked_add(start.next_size).is_some_and(|e| e <= size));
     let at = at.ok_or_else(|| err("the 7z header is past the end of the file (a damaged or cut archive, or one part of a multi-part 7z)"))?;
     if start.next_size > MAX_HEADER {
@@ -93,14 +92,14 @@ fn header_bytes(path: &Path, file: &File, size: u64, start: &Start) -> Result<(V
 }
 
 pub fn open(path: &Path) -> Result<Opened> {
-    let file = File::open(path)?;
-    let size = file.metadata()?.len();
-    let head = read_at(&file, 0, 32.min(size as usize)).map_err(|_| err("not a 7z archive"))?;
+    let file = crate::index::open_at(path)?;
+    let size = file.size()?;
+    let head = read_at(&*file, 0, 32.min(size as usize)).map_err(|_| err("not a 7z archive"))?;
     let start = parse_start(&head)?;
     let (header, header_at, tail_at, encoded) = if start.next_size == 0 {
         (Header::default(), START_LEN, START_LEN, false)
     } else {
-        let (bytes, at, tail_at, encoded) = header_bytes(path, &file, size, &start)?;
+        let (bytes, at, tail_at, encoded) = header_bytes(path, &*file, size, &start)?;
         (parse_header(&bytes)?, at, tail_at, encoded)
     };
     Ok(analyze(path, size, start, header, header_at, tail_at, encoded))

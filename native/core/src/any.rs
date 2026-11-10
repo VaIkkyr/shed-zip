@@ -30,7 +30,15 @@ impl Kind {
     }
 }
 
+fn start_of(path: &Path) -> std::path::PathBuf {
+    match crate::sets::set_of(path) {
+        Some(s) if s.parts => s.first,
+        _ => path.to_path_buf(),
+    }
+}
+
 pub fn kind_of(path: &Path) -> Result<Kind> {
+    let path = &start_of(path);
     let f = File::open(path)?;
     let len = f.metadata()?.len();
     let head = read_at(&f, 0, len.min(32) as usize)?;
@@ -46,6 +54,9 @@ pub fn kind_of(path: &Path) -> Result<Kind> {
 }
 
 pub fn kind_for_run(archive: &Path, out: &Path) -> Kind {
+    if rar::has_run(out) {
+        return Kind::Rar;
+    }
     let jp = crate::journal::paths(out);
     match crate::journal::meta_kind(&jp).as_deref() {
         Some("7z") => return Kind::SevenZ,
@@ -56,6 +67,15 @@ pub fn kind_for_run(archive: &Path, out: &Path) -> Kind {
 }
 
 pub const FAST_IN_PLACE: &str = "freeing space while extracting is not ready yet for this kind of .szip. Use szip x, which keeps the archive";
+pub fn why_not_in_place(path: &Path, o: &Opened) -> Option<String> {
+    match o {
+        Opened::Rar(r) => rar::can_free(r).err().map(str::to_string),
+        Opened::Fast(_) => Some(FAST_IN_PLACE.to_string()),
+        Opened::SevenZ(_) if crate::sets::set_of(path).is_some_and(|s| s.parts) => Some("a 7z split into parts (.001, .002 ...) cannot free space as it goes yet".to_string()),
+        _ => None,
+    }
+}
+
 pub const RAR_IN_PLACE: &str = "a RAR is extracted normally: S-Zip can read RAR but not change it (RAR's license forbids writing RAR files), so it cannot shrink one as it goes. Use szip x, which keeps the archive";
 
 pub struct Row {
@@ -80,6 +100,7 @@ fn millis(m: Mtime) -> Option<u64> {
 }
 
 pub fn open(path: &Path) -> Result<Opened> {
+    let path = &start_of(path);
     Ok(match kind_of(path)? {
         Kind::Zip => Opened::Zip(extract::open(path)?),
         Kind::SevenZ => Opened::SevenZ(sevenz::open(path)?),

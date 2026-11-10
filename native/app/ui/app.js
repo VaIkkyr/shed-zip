@@ -503,7 +503,7 @@ async function runFromMenu(st) {
   if (r === 'test') return startJob({ kind: 'test', archive: a.path }, `Testing ${a.name}`, a.name);
   if (r === 'plan') { $('#view').innerHTML = ''; return openExtract(); }
   if (a.inPlace === false) return startJob({ kind: 'extract', archive: a.path, out: a.defaultOut }, `Extracting ${a.name}`, a.defaultOut);
-  askKeep(async (keep) => {
+  const go = async (keep) => {
     try {
       const p = await invoke('plan_extract', { archive: a.path, out: a.defaultOut, keep });
       if (!p.ready) return menuFail('Cannot start', p.problems.length ? p.problems.slice(0, 8).join('\n') : `Needs ${bytes(p.need)} free, ${bytes(p.free)} is free.`);
@@ -511,7 +511,9 @@ async function runFromMenu(st) {
       return menuFail('Cannot start', String(e));
     }
     startJob({ kind: 'inplace', archive: a.path, out: a.defaultOut, keep }, `Extracting ${a.name}`, a.defaultOut);
-  }, null, true);
+  };
+  if (a.format === 'RAR') return go([]);
+  askKeep(go, null, true);
 }
 
 function plainText(s) {

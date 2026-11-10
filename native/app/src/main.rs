@@ -58,6 +58,9 @@ struct Row {
 }
 
 fn default_out_of(archive: &Path) -> PathBuf {
+    if let Some(s) = szip_core::sets::set_of(archive) {
+        return archive.with_file_name(s.base);
+    }
     let stem = archive.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "extracted".into());
     archive.with_file_name(if archive.extension().is_some() { stem } else { format!("{stem} (extracted)") })
 }
@@ -89,8 +92,8 @@ fn open_archive(path: String) -> Result<Value, String> {
         "zip64": zip64,
         "format": o.kind().name(),
         "solid": solid,
-        "inPlace": o.kind().in_place(),
-        "whyNotInPlace": if o.kind().in_place() { None } else { Some(any::RAR_IN_PLACE) },
+        "inPlace": any::why_not_in_place(Path::new(&path), &o).is_none(),
+        "whyNotInPlace": any::why_not_in_place(Path::new(&path), &o),
         "files": rows.iter().filter(|r| !r.dir).count(),
         "unpacked": rows.iter().map(|r| r.size).sum::<u64>(),
         "entries": rows,
@@ -130,6 +133,29 @@ fn plan_extract(archive: String, out: String, keep: Vec<String>) -> Result<Value
                 "text": sevenz::inplace::format_plan(&r),
             }));
         }
+        any::Kind::Rar if szip_core::rar::has_run(&out) => {
+            return Ok(json!({ "fits": true, "ready": true, "need": 0, "free": szip_core::fsx::volume(&out).free, "freeAfter": 0, "unpacked": 0, "sameDrive": true, "peak": null, "keepCount": 0, "running": { "done": 0, "total": 0 }, "problems": [] }));
+        }
+        any::Kind::Rar if keep.is_empty() && matches!(any::open(&archive), Ok(any::Opened::Rar(ref r)) if szip_core::rar::can_free(r).is_ok()) => {
+            let Ok(any::Opened::Rar(r)) = any::open(&archive) else { return Err("cannot open the RAR".into()) };
+            let free = szip_core::fsx::volume(&out).free;
+            let need = szip_core::rar::peak_need(&r);
+            let problems: Vec<String> = r.problems.iter().map(|p| format!("{}: {}", p.name, p.error)).collect();
+            let fits = free >= need + (512 << 20);
+            return Ok(json!({
+                "fits": fits,
+                "ready": fits && problems.is_empty(),
+                "need": need,
+                "free": free,
+                "freeAfter": free as i64 + r.size as i64 - r.unpacked() as i64,
+                "unpacked": r.unpacked(),
+                "sameDrive": szip_core::fsx::same_volume(&archive, &out),
+                "peak": null,
+                "keepCount": 0,
+                "running": null,
+                "problems": problems,
+            }));
+        }
         any::Kind::Rar | any::Kind::Fast => {
             let o = any::open(&archive).map_err(|e| e.0)?;
             let free = szip_core::fsx::volume(&out).free;
@@ -145,7 +171,7 @@ fn plan_extract(archive: String, out: String, keep: Vec<String>) -> Result<Value
                 "keepCount": 0,
                 "running": null,
                 "problems": o.problems().iter().map(|p| format!("{}: {}", p.name, p.error)).collect::<Vec<_>>(),
-                "text": any::RAR_IN_PLACE,
+                "text": any::why_not_in_place(&archive, &o),
             }));
         }
         any::Kind::Zip => {}
@@ -352,10 +378,39 @@ fn inplace_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: PathBuf, keep
     let kind = any::kind_for_run(&archive, &out);
     spawn_job(app, jobs, sample, move |stop| match kind {
         any::Kind::SevenZ => run_inplace(&live, &stop, &out, keep, "7z", |o| sevenz::inplace::extract(&archive, &out, o)),
-        any::Kind::Rar => Outcome::Failed(format!("Not started: {}.", any::RAR_IN_PLACE)),
+        any::Kind::Rar => run_rar_parts(&live, &stop, &archive, &out, &keep),
         any::Kind::Fast => Outcome::Failed(format!("Not started: {}.", any::FAST_IN_PLACE)),
         any::Kind::Zip => run_inplace(&live, &stop, &out, keep, "zip", |o| inplace::extract(&archive, &out, o)),
     })
+}
+
+fn run_rar_parts(live: &Mutex<Sample>, stop: &AtomicBool, archive: &Path, out: &Path, keep: &[String]) -> Outcome {
+    if !keep.is_empty() {
+        return Outcome::Failed("Not started: a RAR cannot keep files, RAR's license forbids changing it.".into());
+    }
+    let (files, bytes) = match any::open(archive) {
+        Ok(o) => (o.files(), o.unpacked()),
+        Err(_) => (0, 0),
+    };
+    let progress = Arc::new(szip_core::extract::Progress::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let r = std::thread::scope(|s| {
+        let (p2, d2) = (progress.clone(), done.clone());
+        s.spawn(move || {
+            while !d2.load(Relaxed) {
+                *live.lock().unwrap() = Sample { packed: 0, done_bytes: p2.bytes.load(Relaxed), total_bytes: bytes, done_files: p2.files.load(Relaxed), total_files: files, name: String::new() };
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+        let r = szip_core::rar::extract_freeing(archive, out, &progress, stop, &|_| {});
+        done.store(true, Relaxed);
+        r
+    });
+    match r {
+        Ok(rep) => Outcome::Done { message: format!("{} files, {}. {} parts deleted.", plan::count(rep.files), human_bytes(rep.bytes), rep.deleted), output: Some(out.display().to_string()) },
+        Err(_) if stop.load(Relaxed) => Outcome::Stopped("Extract again to continue.".into()),
+        Err(e) => Outcome::Failed(format!("{}\nNothing is lost: extract again to continue.", e.0)),
+    }
 }
 
 fn run_inplace<R: Problems>(live: &Mutex<Sample>, stop: &AtomicBool, out: &Path, keep: Vec<String>, _kind: &str, start: impl FnOnce(&inplace::Options<R>) -> std::result::Result<inplace::Done, inplace::Fail<R>>) -> Outcome {

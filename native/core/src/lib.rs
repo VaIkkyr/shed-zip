@@ -13,6 +13,7 @@ pub mod pack;
 pub mod packmove;
 pub mod plan;
 pub mod rar;
+pub mod sets;
 pub mod sevenz;
 pub mod wintime;
 pub mod zipwrite;

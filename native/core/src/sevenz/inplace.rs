@@ -224,7 +224,15 @@ fn simulate(o: &Opened, cluster: u64, journal_bytes: u64, kept: &[bool]) -> (u64
     (peak.max(0) as u64, peak_block, out, seals)
 }
 
+fn not_split(archive: &Path) -> Result<()> {
+    if crate::sets::set_of(archive).is_some_and(|s| s.parts) {
+        return Err(crate::err("a 7z split into parts (.001, .002 ...) cannot free space as it goes yet: use szip x, which keeps the parts"));
+    }
+    Ok(())
+}
+
 pub fn inspect(archive: &Path, out: &Path, keep_specs: &[String]) -> Result<Plan> {
+    not_split(archive)?;
     let archive = std::path::absolute(archive)?;
     let out = std::path::absolute(out)?;
     let jp = journal::paths(&out);
@@ -389,6 +397,7 @@ fn refused(msg: &str, report: Plan) -> Fail<Plan> {
 }
 
 pub fn extract(archive: &Path, out: &Path, o: &Options<Plan>) -> std::result::Result<Done, Fail<Plan>> {
+    not_split(archive)?;
     let archive = std::path::absolute(archive)?;
     let out = std::path::absolute(out)?;
     let jp = journal::paths(&out);

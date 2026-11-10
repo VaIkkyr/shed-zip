@@ -27,11 +27,80 @@ pub(crate) fn u64le(b: &[u8], p: usize) -> u64 {
     u64::from_le_bytes(a)
 }
 
-pub fn read_at(f: &File, pos: u64, len: usize) -> io::Result<Vec<u8>> {
+pub trait At: Sync + Send {
+    fn at(&self, buf: &mut [u8], pos: u64) -> io::Result<usize>;
+    fn size(&self) -> io::Result<u64>;
+}
+
+impl At for File {
+    fn at(&self, buf: &mut [u8], pos: u64) -> io::Result<usize> {
+        self.seek_read(buf, pos)
+    }
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+}
+
+pub struct Joined {
+    parts: Vec<(File, u64, u64)>,
+    total: u64,
+}
+
+impl At for Joined {
+    fn at(&self, buf: &mut [u8], pos: u64) -> io::Result<usize> {
+        let i = self.parts.partition_point(|(_, start, len)| start + len <= pos);
+        let Some((f, start, len)) = self.parts.get(i) else { return Ok(0) };
+        let want = buf.len().min((start + len - pos).min(usize::MAX as u64) as usize);
+        f.seek_read(&mut buf[..want], pos - start)
+    }
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.total)
+    }
+}
+
+pub fn split_parts(first: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let name = first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let Some((stem, ext)) = name.rsplit_once('.') else { return vec![first.to_path_buf()] };
+    if ext.len() < 3 || !ext.bytes().all(|b| b.is_ascii_digit()) {
+        return vec![first.to_path_buf()];
+    }
+    let mut v = Vec::new();
+    let mut n: usize = ext.parse().unwrap_or(1);
+    loop {
+        let p = first.with_file_name(format!("{stem}.{n:0w$}", w = ext.len()));
+        if !p.exists() {
+            break;
+        }
+        v.push(p);
+        n += 1;
+    }
+    v
+}
+
+pub fn open_at(path: &std::path::Path) -> io::Result<Box<dyn At>> {
+    let first = match crate::sets::set_of(path) {
+        Some(s) if s.parts && s.kind != "rar" => s.first,
+        _ => return Ok(Box::new(File::open(path)?)),
+    };
+    let mut parts = Vec::new();
+    let mut total = 0u64;
+    for p in split_parts(&first) {
+        let f = File::open(&p)?;
+        let len = f.metadata()?.len();
+        parts.push((f, total, len));
+        total += len;
+    }
+    if parts.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("the first part {} is missing", first.display())));
+    }
+    Ok(Box::new(Joined { parts, total }))
+}
+
+pub fn read_at<F: At + ?Sized>(f: &F, pos: u64, len: usize) -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     let mut off = 0;
     while off < len {
-        let n = f.seek_read(&mut buf[off..], pos + off as u64)?;
+        let n = f.at(&mut buf[off..], pos + off as u64)?;
         if n == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file ended early"));
         }
@@ -51,13 +120,13 @@ impl Source for File {
 }
 
 pub struct RangeReader<'a> {
-    file: &'a File,
+    file: &'a dyn At,
     pos: u64,
     end: u64,
 }
 
 impl<'a> RangeReader<'a> {
-    pub fn new(file: &'a File, start: u64, len: u64) -> Self {
+    pub fn new(file: &'a dyn At, start: u64, len: u64) -> Self {
         RangeReader { file, pos: start, end: start + len }
     }
 }
@@ -68,7 +137,7 @@ impl Read for RangeReader<'_> {
             return Ok(0);
         }
         let want = buf.len().min((self.end - self.pos).min(usize::MAX as u64) as usize);
-        let n = self.file.seek_read(&mut buf[..want], self.pos)?;
+        let n = self.file.at(&mut buf[..want], self.pos)?;
         if n == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the archive ended in the middle of an entry"));
         }

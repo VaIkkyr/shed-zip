@@ -137,7 +137,7 @@ pub fn block_threads(o: &Opened, k: usize, side: usize, threads: usize) -> u32 {
     }
     (threads / side.max(1)).max(1) as u32
 }
-pub fn each_file(o: &Opened, path: &Path, file: &File, k: usize, threads: u32, stop: &AtomicBool, mut each: impl FnMut(usize, &mut dyn Read) -> Result<()>) -> Result<()> {
+pub fn each_file(o: &Opened, path: &Path, file: &dyn crate::index::At, k: usize, threads: u32, stop: &AtomicBool, mut each: impl FnMut(usize, &mut dyn Read) -> Result<()>) -> Result<()> {
     let offs = o.header.pack_offsets();
     let cx = Ctx { file, path, header: &o.header, pack_offsets: &offs, threads };
     let mut r = folder_reader(&cx, &o.header.folders[k]).map_err(|e| err(e.to_string()))?;
@@ -198,12 +198,12 @@ pub fn test(archive: &Path, o: &Opened, threads: usize, progress: &Progress, sto
         blocks
             .par_iter()
             .filter_map(|&k| {
-                let file = match File::open(archive) {
+                let file = match crate::index::open_at(archive) {
                     Ok(f) => f,
                     Err(x) => return Some(format!("cannot read the archive ({x})")),
                 };
                 let t = block_threads(o, k, side, threads);
-                each_file(o, archive, &file, k, t, stop, |idx, r| {
+                each_file(o, archive, &*file, k, t, stop, |idx, r| {
                     let n = io::copy(r, &mut io::sink()).map_err(|e| err(format!("damaged ({e})")))?;
                     let _ = idx;
                     done(progress, n);
@@ -320,12 +320,12 @@ pub fn extract_to(archive: &Path, o: &Opened, out: &Path, threads: usize, progre
         let tx = tx;
         pool(threads)?.install(|| {
             blocks.par_iter().for_each(|&k| {
-                let file = match File::open(archive) {
+                let file = match crate::index::open_at(archive) {
                     Ok(f) => f,
                     Err(x) => return fail("the archive", format!("cannot be read ({x})")),
                 };
                 let t = block_threads(o, k, side, threads);
-                let r = each_file(o, archive, &file, k, t, stop, |idx, r| {
+                let r = each_file(o, archive, &*file, k, t, stop, |idx, r| {
                     let it = &items[idx];
                     if it.size <= WHOLE {
                         budget.take(it.size);

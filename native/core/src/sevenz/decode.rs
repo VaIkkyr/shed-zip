@@ -1,7 +1,6 @@
 use super::header::{Coder, Folder, Header, START_LEN};
 use crate::index::RangeReader;
 use crate::{err, Result};
-use std::fs::File;
 use std::io::{self, BufReader, Read};
 
 pub const ID_COPY: &[u8] = &[0x00];
@@ -132,7 +131,7 @@ impl<R: Read> Read for Exact<R> {
 }
 
 pub struct Ctx<'a> {
-    pub file: &'a File,
+    pub file: &'a dyn crate::index::At,
     pub path: &'a std::path::Path,
     pub header: &'a Header,
     pub pack_offsets: &'a [u64],
@@ -240,14 +239,13 @@ pub struct Piece {
     pub unpacked: u64,
 }
 
-pub fn scan_lzma2(file: &File, start: u64, len: u64) -> Option<Vec<Piece>> {
-    use std::os::windows::fs::FileExt;
+pub fn scan_lzma2(file: &dyn crate::index::At, start: u64, len: u64) -> Option<Vec<Piece>> {
     let mut pieces: Vec<Piece> = Vec::new();
     let mut pos = 0u64;
     let mut hdr = [0u8; 6];
     let mut check_props = false;
     while pos < len {
-        let n = file.seek_read(&mut hdr, start + pos).ok()?;
+        let n = file.at(&mut hdr, start + pos).ok()?;
         let c = *hdr.first()?;
         if n == 0 {
             return None;
@@ -354,7 +352,7 @@ impl ParLzma2 {
             .map(|_| {
                 let (shared, stop, taken, pieces, path) = (shared.clone(), stop.clone(), taken.clone(), pieces.clone(), path.clone());
                 std::thread::spawn(move || {
-                    let file = File::open(&path);
+                    let file = crate::index::open_at(&path);
                     loop {
                         let i = taken.fetch_add(1, Ordering::Relaxed);
                         if i >= pieces.len() {
@@ -372,7 +370,7 @@ impl ParLzma2 {
                         }
                         let p = pieces[i];
                         let result = match &file {
-                            Ok(file) => decode_piece(file, p, dict),
+                            Ok(file) => decode_piece(&**file, p, dict),
                             Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
                         };
                         let (m, cv) = &*shared;
@@ -386,7 +384,7 @@ impl ParLzma2 {
     }
 }
 
-fn decode_piece(file: &File, p: Piece, dict: u32) -> io::Result<Vec<u8>> {
+fn decode_piece(file: &dyn crate::index::At, p: Piece, dict: u32) -> io::Result<Vec<u8>> {
     let mut input = BufReader::with_capacity(1 << 20, RangeReader::new(file, p.start, p.len)).chain(&[0u8][..]);
     let mut r = lzma_rust2::Lzma2Reader::new(&mut input, dict, None);
     let mut out = vec![0u8; p.unpacked as usize];

@@ -237,9 +237,9 @@ impl Source for SevenSource<'_> {
     }
     fn read_group(&self, archive: &Path, g: usize, threads: usize, side: usize, stop: &AtomicBool, each: &mut dyn FnMut(usize, &mut dyn Read) -> Result<()>) -> Result<()> {
         let k = (0..self.o.folder_items.len()).filter(|k| !self.o.folder_items[*k].is_empty()).nth(g).ok_or_else(|| err("no such block"))?;
-        let file = File::open(archive)?;
+        let file = crate::index::open_at(archive)?;
         let t = crate::sevenz::extract::block_threads(self.o, k, side, threads);
-        crate::sevenz::extract::each_file(self.o, archive, &file, k, t, stop, |idx, r| each(idx, r))
+        crate::sevenz::extract::each_file(self.o, archive, &*file, k, t, stop, |idx, r| each(idx, r))
     }
 }
 

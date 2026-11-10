@@ -107,6 +107,9 @@ fn parse() -> std::result::Result<Args, (String, i32)> {
 }
 
 fn default_out(archive: &Path) -> PathBuf {
+    if let Some(s) = szip_core::sets::set_of(archive) {
+        return archive.with_file_name(s.base);
+    }
     let stem = archive.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "extracted".into());
     archive.with_file_name(if archive.extension().is_some() { stem } else { format!("{stem} (extracted)") })
 }
@@ -224,14 +227,63 @@ fn confirm(r: &dyn PlanView, yes: bool) -> bool {
     line.trim().eq_ignore_ascii_case("yes")
 }
 
+fn cmd_rar_parts(archive: &Path, out: &Path) -> i32 {
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1);
+    }
+    let progress = Progress::default();
+    let started = Instant::now();
+    let resumed = szip_core::rar::has_run(out);
+    if !resumed {
+        match szip_core::rar::open(archive) {
+            Ok(o) => {
+                if let Err(why) = szip_core::rar::can_free(&o) {
+                    eprintln!("Not started: {why}. Use szip x, which keeps the archive.");
+                    return 2;
+                }
+                let free = szip_core::fsx::volume(out.parent().unwrap_or(out)).free;
+                let need = szip_core::rar::peak_need(&o);
+                println!("{} parts, {} files, {} out. Needs about {} free at the worst moment, {} is free.", szip_core::rar::volume_files(&o.first).len(), count(o.files()), human_bytes(o.unpacked()), human_bytes(need), human_bytes(free));
+                if free < need + (512 << 20) {
+                    eprintln!("Not started: not enough free space.");
+                    return 2;
+                }
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return 1;
+            }
+        }
+    } else {
+        println!("Carrying on from where the last run stopped.");
+    }
+    let r = szip_core::rar::extract_freeing(archive, out, &progress, &STOP, &|p| println!("Deleted {}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+    match r {
+        Ok(rep) => {
+            println!("Done: {} files, {} into {} in {:.1} s. {} parts deleted.", count(rep.files), human_bytes(rep.bytes), out.display(), started.elapsed().as_secs_f64(), rep.deleted);
+            0
+        }
+        Err(e) if STOP.load(Ordering::Relaxed) => {
+            let _ = e;
+            println!("Stopped. Run the same command again to carry on.");
+            130
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            eprintln!("Nothing is lost: run the same command again to carry on.");
+            1
+        }
+    }
+}
+
 fn cmd_extract(args: &Args, archive: &Path, out: &Path) -> i32 {
+    if szip_core::rar::has_run(out) {
+        return cmd_rar_parts(archive, out);
+    }
     match any::kind_for_run(archive, out) {
         any::Kind::SevenZ => extract_with(args, out, "7z", |o| sevenz::inplace::extract(archive, out, o)),
         any::Kind::Zip => extract_with(args, out, "zip", |o| inplace::extract(archive, out, o)),
-        any::Kind::Rar => {
-            eprintln!("Not started: {}.", any::RAR_IN_PLACE);
-            2
-        }
+        any::Kind::Rar => cmd_rar_parts(archive, out),
         any::Kind::Fast => {
             eprintln!("Not started: {}.", any::FAST_IN_PLACE);
             2

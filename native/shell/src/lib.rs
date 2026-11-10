@@ -42,18 +42,21 @@ fn separator() -> MenuItem {
     MenuItem { label: String::new(), action: None }
 }
 
-fn archive_kind(p: &Path) -> Option<&'static str> {
-    let ext = p.extension()?.to_string_lossy().to_lowercase();
-    let kind = match ext.as_str() {
-        "zip" => "zip",
-        "szip" => "szip",
-        "7z" => "7z",
-        "rar" => "rar",
-        _ => return None,
-    };
-    p.is_file().then_some(kind)
-}
+#[path = "../../core/src/sets.rs"]
+mod sets;
 
+fn selection_set(files: &[PathBuf]) -> Option<sets::Set> {
+    let mut found: Option<sets::Set> = None;
+    for f in files {
+        let s = sets::set_of(f)?;
+        match &found {
+            Some(prev) if !prev.first.as_os_str().eq_ignore_ascii_case(s.first.as_os_str()) => return None,
+            Some(_) => {}
+            None => found = Some(s),
+        }
+    }
+    found.filter(|s| s.first.is_file())
+}
 fn short(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
     if chars.len() > 40 {
@@ -88,13 +91,16 @@ pub fn items_for(files: &[PathBuf]) -> Vec<MenuItem> {
         return Vec::new();
     }
     let mut v = Vec::new();
-    if let (1, Some(kind)) = (files.len(), archive_kind(&files[0])) {
-        let zip = files[0].clone();
-        let name = short(&zip.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+    if let Some(set) = selection_set(files) {
+        let kind = set.kind;
+        let zip = set.first.clone();
+        let name = short(&set.base);
         let run = |action: &'static str| Action::Run { action, archive: zip.clone(), sources: Vec::new() };
         v.push(item("Open in S-Zip".into(), Action::Open(zip.clone())));
         if kind != "rar" {
             v.push(item("Extract files...".into(), Action::Pick(zip.clone())));
+        }
+        if kind != "rar" || set.parts {
             v.push(item(format!("Extract to \"{name}\\\", freeing space"), run("extract")));
         }
         v.push(item(format!("Extract to \"{name}\\\""), run("x")));
@@ -408,6 +414,41 @@ mod tests {
         let both = add_target(&[folder, a], "szip").unwrap();
         assert_eq!(both.parent().unwrap(), d.as_path());
         assert!(both.file_name().unwrap().to_string_lossy().ends_with(".szip"));
+    }
+
+    #[test]
+    fn a_selected_set_is_one_archive() {
+        let d = tmp("set");
+        let parts: Vec<PathBuf> = (1..=11).map(|n| d.join(format!("SnowRunner.v1.0-OFME.part{n:02}.rar"))).collect();
+        for p in &parts {
+            std::fs::write(p, b"Rar!").unwrap();
+        }
+        let want = vec![
+            "Open in S-Zip",
+            "Extract to \"SnowRunner.v1.0-OFME\\\", freeing space",
+            "Extract to \"SnowRunner.v1.0-OFME\\\"",
+            "---",
+            "Test archive",
+            "---",
+        ];
+        for pick in [parts.clone(), vec![parts[6].clone()], vec![parts[10].clone(), parts[0].clone(), parts[3].clone()]] {
+            let items = items_for(&pick);
+            assert_eq!(labels(&items)[..6], want[..]);
+            for it in items.iter().take(3) {
+                match &it.action {
+                    Some(Action::Open(a)) | Some(Action::Run { archive: a, .. }) => assert_eq!(a, &parts[0]),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+        let other = d.join("Other.part01.rar");
+        std::fs::write(&other, b"Rar!").unwrap();
+        assert_eq!(labels(&items_for(&[parts[0].clone(), other]))[0], "Add to archive...", "two different sets are not one archive");
+        for ext in ["7z.001", "7z.002"] {
+            std::fs::write(d.join(format!("Game.{ext}")), b"7z").unwrap();
+        }
+        let items = items_for(&[d.join("Game.7z.002")]);
+        assert_eq!(labels(&items)[2], "Extract to \"Game\\\", freeing space");
     }
 
     #[test]
