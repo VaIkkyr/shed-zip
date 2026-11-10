@@ -27,6 +27,7 @@ const HELP: &str = "Shed-Zip (S-Zip) native: extract a zip or 7z while it shrink
                          (compress in place: needs only a little free space)
       --sources-list <file>  more files or folders to add, one per line
       folder  adds the folder itself;  folder\\*  adds what is in it
+      --password <p>     the password of an encrypted RAR
       --threads <n>      worker threads (test and a: every core; extract and x: half)
 
 Everything is extracted. Kept files also stay in the archive, which then
@@ -48,6 +49,7 @@ struct Args {
     method: String,
     level: Option<i32>,
     move_files: bool,
+    password: Option<String>,
 }
 
 fn parse() -> std::result::Result<Args, (String, i32)> {
@@ -57,6 +59,7 @@ fn parse() -> std::result::Result<Args, (String, i32)> {
     let mut keep: Vec<String> = Vec::new();
     let (mut method, mut level, mut move_files) = ("deflate".to_string(), None, false);
     let mut listed: Vec<PathBuf> = Vec::new();
+    let mut password: Option<String> = None;
     while let Some(a) = it.next() {
         let (name, inline) = match a.split_once('=') {
             Some((n, v)) if n.starts_with("--") => (n.to_string(), Some(v.to_string())),
@@ -78,6 +81,7 @@ fn parse() -> std::result::Result<Args, (String, i32)> {
             "--method" | "-m" => method = value("--method")?.to_lowercase(),
             "--level" => level = Some(value("--level")?.parse().map_err(|_| ("--level needs a number".to_string(), 1))?),
             "--move" => move_files = true,
+            "--password" | "-p" => password = Some(value("--password")?),
             "--sources-list" => {
                 let file = value("--sources-list")?;
                 let text = std::fs::read_to_string(&file).map_err(|e| (format!("cannot read {file}: {e}"), 1))?;
@@ -103,7 +107,7 @@ fn parse() -> std::result::Result<Args, (String, i32)> {
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         threads = if cmd == "test" || cmd == "a" { cores } else { (cores / 2).clamp(1, 8) };
     }
-    Ok(Args { cmd, archive: PathBuf::from(archive), out, sources, threads, yes, json, keep, method, level, move_files })
+    Ok(Args { cmd, archive: PathBuf::from(archive), out, sources, threads, yes, json, keep, method, level, move_files, password })
 }
 
 fn default_out(archive: &Path) -> PathBuf {
@@ -227,7 +231,7 @@ fn confirm(r: &dyn PlanView, yes: bool) -> bool {
     line.trim().eq_ignore_ascii_case("yes")
 }
 
-fn cmd_rar_parts(archive: &Path, out: &Path) -> i32 {
+fn cmd_rar_parts(archive: &Path, out: &Path, pw: Option<&str>) -> i32 {
     unsafe {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1);
     }
@@ -235,7 +239,7 @@ fn cmd_rar_parts(archive: &Path, out: &Path) -> i32 {
     let started = Instant::now();
     let resumed = szip_core::rar::has_run(out);
     if !resumed {
-        match szip_core::rar::open(archive) {
+        match szip_core::rar::open_pw(archive, pw) {
             Ok(o) => {
                 if let Err(why) = szip_core::rar::can_free(&o) {
                     eprintln!("Not started: {why}. Use szip x, which keeps the archive.");
@@ -257,7 +261,7 @@ fn cmd_rar_parts(archive: &Path, out: &Path) -> i32 {
     } else {
         println!("Carrying on from where the last run stopped.");
     }
-    let r = szip_core::rar::extract_freeing(archive, out, &progress, &STOP, &|p| println!("Deleted {}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+    let r = szip_core::rar::extract_freeing(archive, out, pw, &progress, &STOP, &|p| println!("Deleted {}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     match r {
         Ok(rep) => {
             println!("Done: {} files, {} into {} in {:.1} s. {} parts deleted.", count(rep.files), human_bytes(rep.bytes), out.display(), started.elapsed().as_secs_f64(), rep.deleted);
@@ -278,12 +282,12 @@ fn cmd_rar_parts(archive: &Path, out: &Path) -> i32 {
 
 fn cmd_extract(args: &Args, archive: &Path, out: &Path) -> i32 {
     if szip_core::rar::has_run(out) {
-        return cmd_rar_parts(archive, out);
+        return cmd_rar_parts(archive, out, args.password.as_deref());
     }
     match any::kind_for_run(archive, out) {
         any::Kind::SevenZ => extract_with(args, out, "7z", |o| sevenz::inplace::extract(archive, out, o)),
         any::Kind::Zip => extract_with(args, out, "zip", |o| inplace::extract(archive, out, o)),
-        any::Kind::Rar => cmd_rar_parts(archive, out),
+        any::Kind::Rar => cmd_rar_parts(archive, out, args.password.as_deref()),
         any::Kind::Fast => {
             eprintln!("Not started: {}.", any::FAST_IN_PLACE);
             2
@@ -532,7 +536,7 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         "list" => {
-            let o = match any::open(&archive) {
+            let o = match any::open_with(&archive, args.password.as_deref()) {
                 Ok(o) => o,
                 Err(e) => {
                     eprintln!("Cannot list: {e}");
@@ -554,7 +558,7 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         "test" => {
-            let o = match any::open(&archive) {
+            let o = match any::open_with(&archive, args.password.as_deref()) {
                 Ok(o) => o,
                 Err(e) => {
                     eprintln!("Cannot test: {e}");
@@ -615,7 +619,7 @@ fn run() -> Result<i32> {
         "extract" => Ok(cmd_extract(&args, &archive, &out)),
         "a" => Ok(cmd_pack(&args, &archive)),
         "x" => {
-            let o = any::open(&archive)?;
+            let o = any::open_with(&archive, args.password.as_deref())?;
             let profiling = std::env::var("SZIP_PROFILE").as_deref() == Ok("1");
             extract::profile::ON.store(profiling, Ordering::Relaxed);
             let (done, h) = watch(progress.clone(), o.files(), o.unpacked());
@@ -640,7 +644,7 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         "mount" => {
-            let o = any::open(&archive)?;
+            let o = any::open_with(&archive, args.password.as_deref())?;
             if !o.problems().is_empty() {
                 eprintln!("The archive cannot be opened safely ({} problems).", o.problems().len());
                 return Ok(2);

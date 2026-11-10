@@ -100,11 +100,19 @@ fn millis(m: Mtime) -> Option<u64> {
 }
 
 pub fn open(path: &Path) -> Result<Opened> {
+    open_with(path, None)
+}
+
+pub fn needs_password(e: &str) -> bool {
+    e.contains(rar::NEEDS_PASSWORD) || e.contains(rar::WRONG_PASSWORD)
+}
+
+pub fn open_with(path: &Path, password: Option<&str>) -> Result<Opened> {
     let path = &start_of(path);
     Ok(match kind_of(path)? {
         Kind::Zip => Opened::Zip(extract::open(path)?),
         Kind::SevenZ => Opened::SevenZ(sevenz::open(path)?),
-        Kind::Rar => Opened::Rar(rar::open(path)?),
+        Kind::Rar => Opened::Rar(rar::open_pw(path, password)?),
         Kind::Fast => Opened::Fast(fast::open(path)?),
     })
 }

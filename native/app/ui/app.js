@@ -384,9 +384,57 @@ async function pickArchive() {
   if (p) openPath(Array.isArray(p) ? p[0] : p);
 }
 
+const PW_NEEDED = /needs a password|password is wrong/i;
+
+function askPassword(name, wrong) {
+  return new Promise((resolve) => {
+    const html = `<div class="pwbox">
+        <header><h2>Password</h2><p class="keepcase">${esc(name)}</p></header>
+        <div class="body">${wrong ? '<p class="pwwrong">Wrong password</p>' : ''}<input type="password" id="pwIn" autocomplete="off" spellcheck="false"></div>
+        <footer class="center"><button class="btn" id="pwNo">Cancel</button><button class="btn primary" id="pwOk">OK</button></footer>
+      </div>`;
+    if (S.fromMenu) {
+      overlay('');
+      $('#view').innerHTML = `<div class="jobpage">${html}</div>`;
+    } else {
+      overlay(`<div class="dialog small" role="dialog">${html}</div>`);
+    }
+    const input = $('#pwIn');
+    const done = (v) => {
+      if (!S.fromMenu) overlay('');
+      resolve(v);
+    };
+    $('#pwOk').onclick = () => input.value && done(input.value);
+    $('#pwNo').onclick = () => done(null);
+    input.onkeydown = (e) => {
+      if (e.key === 'Enter' && input.value) done(input.value);
+      if (e.key === 'Escape') done(null);
+    };
+    invoke('show_window');
+    input.focus();
+  });
+}
+
 async function loadArchive(path) {
-  const a = await invoke('open_archive', { path });
-  a.tree = buildTree(a.entries);
+  if (S.pwFor !== path) {
+    S.pw = null;
+    S.pwFor = path;
+  }
+  let a;
+  for (let wrong = false; ; ) {
+    try {
+      a = await invoke('open_archive', { path, password: S.pw || null });
+    } catch (e) {
+      if (!PW_NEEDED.test(String(e))) throw e;
+      wrong = /wrong/i.test(String(e));
+      a = null;
+    }
+    if (a && !(a.problems || []).some((p) => /needs a password/i.test(p))) break;
+    if (a) wrong = !!S.pw;
+    const pw = await askPassword(baseName(path), wrong);
+    if (pw === null) throw new Error('Cancelled');
+    S.pw = pw;
+  }  a.tree = buildTree(a.entries);
   S.arc = a;
   S.cwd = '';
   S.keep = new Set();
@@ -401,7 +449,7 @@ async function openPath(path) {
     listRows();
     render();
   } catch (e) {
-    message('Cannot open', String(e));
+    if (!/Cancelled/.test(String(e))) message('Cannot open', String(e));
   }
 }
 
@@ -497,6 +545,7 @@ async function runFromMenu(st) {
   try {
     a = await loadArchive(st.open);
   } catch (e) {
+    if (/Cancelled/.test(String(e))) return invoke('close_window');
     return menuFail('Cannot open', String(e));
   }
   if (r === 'x') return startJob({ kind: 'extract', archive: a.path, out: a.defaultOut }, `Extracting ${a.name}`, a.defaultOut);
@@ -505,7 +554,7 @@ async function runFromMenu(st) {
   if (a.inPlace === false) return startJob({ kind: 'extract', archive: a.path, out: a.defaultOut }, `Extracting ${a.name}`, a.defaultOut);
   const go = async (keep) => {
     try {
-      const p = await invoke('plan_extract', { archive: a.path, out: a.defaultOut, keep });
+      const p = await invoke('plan_extract', { archive: a.path, out: a.defaultOut, keep, password: S.pw || null });
       if (!p.ready) return menuFail('Cannot start', p.problems.length ? p.problems.slice(0, 8).join('\n') : `Needs ${bytes(p.need)} free, ${bytes(p.free)} is free.`);
     } catch (e) {
       return menuFail('Cannot start', String(e));
@@ -556,7 +605,7 @@ function openExtract(mode = null) {
     D.busy = true;
     draw();
     try {
-      const plan = await invoke('plan_extract', { archive: a.path, out: D.out, keep: specs() });
+      const plan = await invoke('plan_extract', { archive: a.path, out: D.out, keep: specs(), password: S.pw || null });
       if (seq !== D.seq) return;
       D.plan = plan;
       D.error = null;
@@ -641,6 +690,7 @@ function openExtract(mode = null) {
 
 async function startJob(req, title, sub, after = {}) {
   try {
+    if (req.kind !== 'pack') req.password = S.pw || null;
     const id = await invoke('start_job', { req });
     S.job = { id, req, title, sub, after, state: 'running', started: performance.now(), last: null, rate: 0, p: null };
     drawJob();

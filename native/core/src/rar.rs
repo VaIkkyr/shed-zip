@@ -12,6 +12,9 @@ use unrar_sys as u;
 #[link(name = "advapi32")]
 unsafe extern "system" {}
 
+pub const NEEDS_PASSWORD: &str = "needs a password";
+pub const WRONG_PASSWORD: &str = "the password is wrong";
+
 pub fn is_rar(head: &[u8]) -> bool {
     head.len() >= 7 && &head[..6] == b"Rar!\x1a\x07" && (head[6] == 0 || head[6] == 1)
 }
@@ -43,6 +46,7 @@ pub struct Opened {
     pub multi: bool,
     pub volumes: Vec<PathBuf>,
     pub size: u64,
+    pub password: Option<String>,
 }
 
 impl Opened {
@@ -117,7 +121,8 @@ fn code_text(code: c_int) -> &'static str {
         u::ERAR_ECLOSE => "a file could not be closed",
         u::ERAR_EREAD => "the archive could not be read",
         u::ERAR_EWRITE => "a file could not be written (disk full?)",
-        u::ERAR_MISSING_PASSWORD | u::ERAR_BAD_PASSWORD => "encrypted (password protected)",
+        u::ERAR_MISSING_PASSWORD => NEEDS_PASSWORD,
+        u::ERAR_BAD_PASSWORD => WRONG_PASSWORD,
         u::ERAR_EREFERENCE => "a file it refers to is missing",
         _ => "unrar reported an unknown error",
     }
@@ -126,6 +131,9 @@ fn code_text(code: c_int) -> &'static str {
 struct Calls<'a> {
     missing: Option<String>,
     password: bool,
+    pw: Option<Vec<u16>>,
+    probe: bool,
+    seen: bool,
     progress: Option<&'a Progress>,
     stop: Option<&'a AtomicBool>,
 }
@@ -153,12 +161,29 @@ extern "C" fn callback(msg: u::UINT, user: u::LPARAM, p1: u::LPARAM, p2: u::LPAR
             }
         }
         u::UCM_PROCESSDATA => {
+            if c.probe {
+                c.seen = true;
+                return -1;
+            }
             if let Some(p) = c.progress {
                 p.bytes.fetch_add(p2 as u64, Relaxed);
             }
             if c.stop.is_some_and(|s| s.load(Relaxed)) { -1 } else { 1 }
         }
-        u::UCM_NEEDPASSWORD | u::UCM_NEEDPASSWORDW => {
+        u::UCM_NEEDPASSWORDW => {
+            c.password = true;
+            match &c.pw {
+                Some(pw) if p1 != 0 && p2 > 1 => {
+                    let n = pw.len().min(p2 as usize - 1);
+                    let dst = unsafe { std::slice::from_raw_parts_mut(p1 as *mut u16, n + 1) };
+                    dst[..n].copy_from_slice(&pw[..n]);
+                    dst[n] = 0;
+                    1
+                }
+                _ => -1,
+            }
+        }
+        u::UCM_NEEDPASSWORD => {
             c.password = true;
             -1
         }
@@ -187,8 +212,11 @@ fn open_handle(path: &Path, mode: u32, calls: &mut Calls) -> Result<(Handle, u32
             drop(Handle(h));
         }
         let code = d.open_result as c_int;
+        if code == u::ERAR_BAD_PASSWORD || (calls.pw.is_some() && (code == u::ERAR_BAD_DATA || code == u::ERAR_BAD_ARCHIVE)) {
+            return Err(err(WRONG_PASSWORD));
+        }
         if code == u::ERAR_MISSING_PASSWORD || calls.password {
-            return Err(err("the RAR is encrypted (file names need a password)"));
+            return Err(err(NEEDS_PASSWORD));
         }
         return Err(err(format!("cannot open the RAR: {}", code_text(code))));
     }
@@ -229,9 +257,17 @@ fn process(h: &Handle, op: c_int, dest: Option<&Path>) -> c_int {
     unsafe { u::RARProcessFileW(h.0, op, std::ptr::null(), w.as_ref().map(|v| v.as_ptr() as *const _).unwrap_or(std::ptr::null())) }
 }
 
+fn wide_pw(pw: Option<&str>) -> Option<Vec<u16>> {
+    pw.filter(|s| !s.is_empty()).map(|s| s.encode_utf16().collect())
+}
+
 pub fn open(path: &Path) -> Result<Opened> {
+    open_pw(path, None)
+}
+
+pub fn open_pw(path: &Path, pw: Option<&str>) -> Result<Opened> {
     let first = first_volume(path);
-    let mut calls = Calls { missing: None, password: false, progress: None, stop: None };
+    let mut calls = Calls { missing: None, password: false, pw: wide_pw(pw), probe: false, seen: false, progress: None, stop: None };
     let (h, flags) = open_handle(&first, u::RAR_OM_LIST, &mut calls)?;
     let mut entries = Vec::new();
     let mut problems = Vec::new();
@@ -280,27 +316,27 @@ pub fn open(path: &Path) -> Result<Opened> {
                 parts.push(Vec::new());
             }
         }
-        if e.encrypted {
-            problems.push(Problem::new("encrypted", &e.name, "is encrypted (password protected)"));
+        if e.encrypted && pw.is_none() {
+            problems.push(Problem::new("encrypted", &e.name, NEEDS_PASSWORD));
         }
         if e.link {
             problems.push(Problem::new("method", &e.name, "is a link (symbolic link, junction, hard link or file copy), which this version does not create"));
         }
     }
     problems.extend(collisions(entries.iter().zip(&parts).map(|(e, p)| (e.name.as_str(), p.as_slice(), e.is_dir))));
-    Ok(Opened { first, entries, parts, problems, solid: flags & u::ROADF_SOLID != 0, multi: flags & u::ROADF_VOLUME != 0, volumes, size })
+    Ok(Opened { first, entries, parts, problems, solid: flags & u::ROADF_SOLID != 0, multi: flags & u::ROADF_VOLUME != 0, volumes, size, password: pw.map(str::to_string) })
 }
 
 pub fn test(o: &Opened, progress: &Progress, stop: &AtomicBool) -> Result<TestReport> {
     let mut problems: Vec<String> = o.problems.iter().filter(|p| matches!(p.kind, "layout" | "method" | "encrypted")).map(|p| format!("{}: {}", p.name, p.error)).collect();
-    let mut calls = Calls { missing: None, password: false, progress: Some(progress), stop: Some(stop) };
+    let mut calls = Calls { missing: None, password: false, pw: wide_pw(o.password.as_deref()), probe: false, seen: false, progress: Some(progress), stop: Some(stop) };
     let (h, _) = open_handle(&o.first, u::RAR_OM_EXTRACT, &mut calls)?;
     let (mut files, mut bytes) = (0u64, 0u64);
     while let Ok(Some(e)) = header(&h) {
         if stop.load(Relaxed) {
             return Err(err(STOPPED));
         }
-        let op = if e.is_dir || e.link || e.encrypted { u::RAR_SKIP } else { u::RAR_TEST };
+        let op = if e.is_dir || e.link || (e.encrypted && calls.pw.is_none()) { u::RAR_SKIP } else { u::RAR_TEST };
         let r = process(&h, op, None);
         if stop.load(Relaxed) {
             return Err(err(STOPPED));
@@ -311,7 +347,8 @@ pub fn test(o: &Opened, progress: &Progress, stop: &AtomicBool) -> Result<TestRe
                 problems.push(format!("{}: the part \"{part}\" is missing", e.name));
                 break;
             }
-            problems.push(format!("{}: {}", e.name, code_text(r)));
+            let why = if calls.pw.is_some() && e.encrypted && (r == u::ERAR_BAD_DATA || r == u::ERAR_BAD_PASSWORD) { WRONG_PASSWORD } else { code_text(r) };
+            problems.push(format!("{}: {why}", e.name));
             continue;
         }
         if op == u::RAR_TEST {
@@ -333,7 +370,7 @@ pub fn extract_to(o: &Opened, out: &Path, progress: &Progress, stop: &AtomicBool
     }
     fs::create_dir_all(out)?;
     let by_name: std::collections::HashMap<&str, usize> = o.entries.iter().enumerate().map(|(i, e)| (e.name.as_str(), i)).collect();
-    let mut calls = Calls { missing: None, password: false, progress: Some(progress), stop: Some(stop) };
+    let mut calls = Calls { missing: None, password: false, pw: wide_pw(o.password.as_deref()), probe: false, seen: false, progress: Some(progress), stop: Some(stop) };
     let (h, _) = open_handle(&o.first, u::RAR_OM_EXTRACT, &mut calls)?;
     let (mut files, mut bytes) = (0u64, 0u64);
     let mut dirs: Vec<(PathBuf, Entry)> = Vec::new();
@@ -371,6 +408,7 @@ pub fn extract_to(o: &Opened, out: &Path, progress: &Progress, stop: &AtomicBool
             let _ = fs::remove_file(&target);
             let why = match &calls.missing {
                 Some(m) => format!("the part \"{m}\" is missing"),
+                None if calls.pw.is_some() && e.encrypted && (r == u::ERAR_BAD_DATA || r == u::ERAR_BAD_PASSWORD) => WRONG_PASSWORD.to_string(),
                 None => code_text(r).to_string(),
             };
             return Err(err(format!("{}: {why}", e.name)));
@@ -508,10 +546,10 @@ pub fn volume_files(first: &Path) -> Vec<PathBuf> {
     }
     v
 }
-pub fn extract_freeing(archive: &Path, out: &Path, progress: &Progress, stop: &AtomicBool, deleted: &dyn Fn(&Path)) -> Result<FreeReport> {
+pub fn extract_freeing(archive: &Path, out: &Path, pw: Option<&str>, progress: &Progress, stop: &AtomicBool, deleted: &dyn Fn(&Path)) -> Result<FreeReport> {
     let resumed = has_run(out);
     if !resumed {
-        let o = open(archive)?;
+        let o = open_pw(archive, pw)?;
         if !o.problems.is_empty() {
             let list: Vec<String> = o.problems.iter().take(10).map(|p| format!("  {}: {}", p.name, p.error)).collect();
             return Err(err(format!("the archive cannot be extracted safely ({} problems):\n{}", o.problems.len(), list.join("\n"))));
@@ -566,7 +604,7 @@ pub fn extract_freeing(archive: &Path, out: &Path, progress: &Progress, stop: &A
         Ok(())
     };
     if let Some(start) = first_left {
-        let mut calls = Calls { missing: None, password: false, progress: Some(progress), stop: Some(stop) };
+        let mut calls = Calls { missing: None, password: false, pw: wide_pw(pw), probe: false, seen: false, progress: Some(progress), stop: Some(stop) };
         let (h, _) = open_handle(&plan.vols[start], u::RAR_OM_EXTRACT, &mut calls)?;
         loop {
             let e = match header(&h) {
@@ -611,6 +649,7 @@ pub fn extract_freeing(archive: &Path, out: &Path, progress: &Progress, stop: &A
                     let _ = fs::remove_file(&target);
                     let why = match &calls.missing {
                         Some(m) => format!("the part \"{}\" is missing", Path::new(m).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| m.clone())),
+                        None if calls.pw.is_some() && e.encrypted && (r == u::ERAR_BAD_DATA || r == u::ERAR_BAD_PASSWORD) => WRONG_PASSWORD.to_string(),
                         None => code_text(r).to_string(),
                     };
                     return Err(err(format!("{}: {why}", e.name)));
@@ -641,4 +680,23 @@ pub fn extract_freeing(archive: &Path, out: &Path, progress: &Progress, stop: &A
     let _ = fs::remove_dir_all(out.join(crate::names::JOURNAL_DIR));
     let _ = plan.sizes;
     Ok(report)
+}
+pub fn check_password(o: &Opened) -> Result<()> {
+    if o.password.is_none() || !o.entries.iter().any(|e| e.encrypted && !e.is_dir) {
+        return Ok(());
+    }
+    let mut calls = Calls { missing: None, password: false, pw: wide_pw(o.password.as_deref()), probe: true, seen: false, progress: None, stop: None };
+    let (h, _) = open_handle(&o.first, u::RAR_OM_EXTRACT, &mut calls)?;
+    while let Ok(Some(e)) = header(&h) {
+        if !e.encrypted || e.is_dir || e.size == 0 {
+            process(&h, u::RAR_SKIP, None);
+            continue;
+        }
+        let r = process(&h, u::RAR_TEST, None);
+        if calls.seen || r == u::ERAR_SUCCESS {
+            return Ok(());
+        }
+        return Err(err(WRONG_PASSWORD));
+    }
+    Ok(())
 }

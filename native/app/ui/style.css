@@ -308,3 +308,8 @@ body.home-view #app { grid-template-rows: 1fr; }
 body.home-view .home { padding: 12px; display: flex; place-items: stretch; }
 body.home-view .hero { width: 100%; display: flex; }
 body.home-view .drop { flex: 1; display: flex; flex-direction: column; justify-content: center; align-items: center; }
+.pwbox { text-align: center; }
+.pwbox .body { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.pwbox input { width: min(320px, 100%); height: 34px; padding: 0 12px; text-align: center; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 14px; }
+.pwbox input:focus { outline: none; border-color: var(--muted); }
+.pwwrong { margin: 0; color: var(--danger); font-weight: 600; }

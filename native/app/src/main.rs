@@ -66,9 +66,12 @@ fn default_out_of(archive: &Path) -> PathBuf {
 }
 
 #[tauri::command]
-fn open_archive(path: String) -> Result<Value, String> {
+fn open_archive(path: String, password: Option<String>) -> Result<Value, String> {
     let archive = std::path::absolute(&path).map_err(|e| e.to_string())?;
-    let o = any::open(&archive).map_err(|e| e.0)?;
+    let o = any::open_with(&archive, password.as_deref()).map_err(|e| e.0)?;
+    if let any::Opened::Rar(r) = &o {
+        szip_core::rar::check_password(r).map_err(|e| e.0)?;
+    }
     let rows: Vec<Row> = o
         .rows()
         .into_iter()
@@ -112,7 +115,7 @@ fn peek(archive: &Path, out: &Path) -> journal::Peek {
 }
 
 #[tauri::command]
-fn plan_extract(archive: String, out: String, keep: Vec<String>) -> Result<Value, String> {
+fn plan_extract(archive: String, out: String, keep: Vec<String>, password: Option<String>) -> Result<Value, String> {
     let (archive, out) = (PathBuf::from(&archive), PathBuf::from(&out));
     match any::kind_for_run(&archive, &out) {
         any::Kind::SevenZ => {
@@ -136,8 +139,8 @@ fn plan_extract(archive: String, out: String, keep: Vec<String>) -> Result<Value
         any::Kind::Rar if szip_core::rar::has_run(&out) => {
             return Ok(json!({ "fits": true, "ready": true, "need": 0, "free": szip_core::fsx::volume(&out).free, "freeAfter": 0, "unpacked": 0, "sameDrive": true, "peak": null, "keepCount": 0, "running": { "done": 0, "total": 0 }, "problems": [] }));
         }
-        any::Kind::Rar if keep.is_empty() && matches!(any::open(&archive), Ok(any::Opened::Rar(ref r)) if szip_core::rar::can_free(r).is_ok()) => {
-            let Ok(any::Opened::Rar(r)) = any::open(&archive) else { return Err("cannot open the RAR".into()) };
+        any::Kind::Rar if keep.is_empty() && matches!(any::open_with(&archive, password.as_deref()), Ok(any::Opened::Rar(ref r)) if szip_core::rar::can_free(r).is_ok()) => {
+            let Ok(any::Opened::Rar(r)) = any::open_with(&archive, password.as_deref()) else { return Err("cannot open the RAR".into()) };
             let free = szip_core::fsx::volume(&out).free;
             let need = szip_core::rar::peak_need(&r);
             let problems: Vec<String> = r.problems.iter().map(|p| format!("{}: {}", p.name, p.error)).collect();
@@ -157,7 +160,7 @@ fn plan_extract(archive: String, out: String, keep: Vec<String>) -> Result<Value
             }));
         }
         any::Kind::Rar | any::Kind::Fast => {
-            let o = any::open(&archive).map_err(|e| e.0)?;
+            let o = any::open_with(&archive, password.as_deref()).map_err(|e| e.0)?;
             let free = szip_core::fsx::volume(&out).free;
             return Ok(json!({
                 "fits": false,
@@ -332,8 +335,8 @@ fn threads(writing: bool) -> usize {
     if writing { (cores / 2).clamp(1, 8) } else { cores }
 }
 
-fn plain_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: Option<PathBuf>) -> Result<u64, String> {
-    let o = any::open(&archive).map_err(|e| e.0)?;
+fn plain_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: Option<PathBuf>, password: Option<String>) -> Result<u64, String> {
+    let o = any::open_with(&archive, password.as_deref()).map_err(|e| e.0)?;
     let total_files = o.files();
     let total_bytes = o.unpacked();
     let progress = Arc::new(extract::Progress::default());
@@ -371,24 +374,24 @@ impl Problems for sevenz::inplace::Plan {
     }
 }
 
-fn inplace_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: PathBuf, keep: Vec<String>) -> u64 {
+fn inplace_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: PathBuf, keep: Vec<String>, password: Option<String>) -> u64 {
     let live = Arc::new(Mutex::new(Sample::default()));
     let l2 = live.clone();
     let sample = move || l2.lock().unwrap().clone();
     let kind = any::kind_for_run(&archive, &out);
     spawn_job(app, jobs, sample, move |stop| match kind {
         any::Kind::SevenZ => run_inplace(&live, &stop, &out, keep, "7z", |o| sevenz::inplace::extract(&archive, &out, o)),
-        any::Kind::Rar => run_rar_parts(&live, &stop, &archive, &out, &keep),
+        any::Kind::Rar => run_rar_parts(&live, &stop, &archive, &out, &keep, password.as_deref()),
         any::Kind::Fast => Outcome::Failed(format!("Not started: {}.", any::FAST_IN_PLACE)),
         any::Kind::Zip => run_inplace(&live, &stop, &out, keep, "zip", |o| inplace::extract(&archive, &out, o)),
     })
 }
 
-fn run_rar_parts(live: &Mutex<Sample>, stop: &AtomicBool, archive: &Path, out: &Path, keep: &[String]) -> Outcome {
+fn run_rar_parts(live: &Mutex<Sample>, stop: &AtomicBool, archive: &Path, out: &Path, keep: &[String], password: Option<&str>) -> Outcome {
     if !keep.is_empty() {
         return Outcome::Failed("Not started: a RAR cannot keep files, RAR's license forbids changing it.".into());
     }
-    let (files, bytes) = match any::open(archive) {
+    let (files, bytes) = match any::open_with(archive, password) {
         Ok(o) => (o.files(), o.unpacked()),
         Err(_) => (0, 0),
     };
@@ -402,7 +405,7 @@ fn run_rar_parts(live: &Mutex<Sample>, stop: &AtomicBool, archive: &Path, out: &
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
         });
-        let r = szip_core::rar::extract_freeing(archive, out, &progress, stop, &|_| {});
+        let r = szip_core::rar::extract_freeing(archive, out, password, &progress, stop, &|_| {});
         done.store(true, Relaxed);
         r
     });
@@ -518,15 +521,16 @@ struct JobRequest {
     level: Option<i32>,
     #[serde(default)]
     move_files: bool,
+    password: Option<String>,
 }
 
 #[tauri::command]
 fn start_job(app: AppHandle, jobs: State<Jobs>, req: JobRequest) -> Result<u64, String> {
     let archive = std::path::absolute(&req.archive).map_err(|e| e.to_string())?;
     match req.kind.as_str() {
-        "test" => plain_job(app, &jobs, archive, None),
-        "extract" => plain_job(app, &jobs, archive, Some(PathBuf::from(req.out.ok_or("no destination")?))),
-        "inplace" => Ok(inplace_job(app, &jobs, archive, PathBuf::from(req.out.ok_or("no destination")?), req.keep)),
+        "test" => plain_job(app, &jobs, archive, None, req.password),
+        "extract" => plain_job(app, &jobs, archive, Some(PathBuf::from(req.out.ok_or("no destination")?)), req.password),
+        "inplace" => Ok(inplace_job(app, &jobs, archive, PathBuf::from(req.out.ok_or("no destination")?), req.keep, req.password)),
         "pack" => {
             let name = match req.method.as_deref().unwrap_or("deflate") {
                 "lzma2" => "deflate",
