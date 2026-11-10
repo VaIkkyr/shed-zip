@@ -232,6 +232,10 @@ fn cmd_extract(args: &Args, archive: &Path, out: &Path) -> i32 {
             eprintln!("Not started: {}.", any::RAR_IN_PLACE);
             2
         }
+        any::Kind::Fast => {
+            eprintln!("Not started: {}.", any::FAST_IN_PLACE);
+            2
+        }
     }
 }
 
@@ -312,7 +316,8 @@ fn cmd_pack(args: &Args, archive: &Path) -> i32 {
     unsafe {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1);
     }
-    let seven = szip_core::sevenz::write::is_7z_name(archive);
+    let fast = args.method == "fast" && szip_core::sevenz::write::is_7z_name(archive);
+    let seven = szip_core::sevenz::write::is_7z_name(archive) && !fast;
     let seven_level = match (seven, args.method.as_str()) {
         (false, _) => 0,
         (true, "store" | "copy") => 0,
@@ -326,7 +331,7 @@ fn cmd_pack(args: &Args, archive: &Path) -> i32 {
         eprintln!("--move does not work for 7z yet: name the archive .zip, or leave --move out");
         return 1;
     }
-    let method = match pack::parse_method(if seven { "store" } else { &args.method }, args.level) {
+    let method = match pack::parse_method(if seven || fast { "store" } else { &args.method }, args.level) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("{e}");
@@ -353,7 +358,9 @@ fn cmd_pack(args: &Args, archive: &Path) -> i32 {
             eprint!("\r{:70}\r", "");
         }
     });
-    let result = if seven {
+    let result = if fast {
+        szip_core::fast::create(archive, &args.sources, args.level.unwrap_or(9).clamp(1, 22), args.threads, &STOP, &progress).map(|r| (r, Vec::new()))
+    } else if seven {
         sevenz::write::create(archive, &args.sources, &sevenz::write::Options::new(seven_level, args.threads), &STOP, &progress).map(|r| (r, Vec::new()))
     } else if args.move_files {
         szip_core::packmove::pack_move(archive, &args.sources, &o, &STOP, &progress, &|r| confirm_pack(r, args.yes))

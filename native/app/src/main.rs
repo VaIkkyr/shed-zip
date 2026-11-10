@@ -130,7 +130,7 @@ fn plan_extract(archive: String, out: String, keep: Vec<String>) -> Result<Value
                 "text": sevenz::inplace::format_plan(&r),
             }));
         }
-        any::Kind::Rar => {
+        any::Kind::Rar | any::Kind::Fast => {
             let o = any::open(&archive).map_err(|e| e.0)?;
             let free = szip_core::fsx::volume(&out).free;
             return Ok(json!({
@@ -353,6 +353,7 @@ fn inplace_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: PathBuf, keep
     spawn_job(app, jobs, sample, move |stop| match kind {
         any::Kind::SevenZ => run_inplace(&live, &stop, &out, keep, "7z", |o| sevenz::inplace::extract(&archive, &out, o)),
         any::Kind::Rar => Outcome::Failed(format!("Not started: {}.", any::RAR_IN_PLACE)),
+        any::Kind::Fast => Outcome::Failed(format!("Not started: {}.", any::FAST_IN_PLACE)),
         any::Kind::Zip => run_inplace(&live, &stop, &out, keep, "zip", |o| inplace::extract(&archive, &out, o)),
     })
 }

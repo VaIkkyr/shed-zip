@@ -2,6 +2,7 @@ pub mod any;
 pub mod crash;
 pub mod decode;
 pub mod extract;
+pub mod fast;
 pub mod fsx;
 pub mod index;
 pub mod inplace;
