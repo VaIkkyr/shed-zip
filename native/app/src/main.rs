@@ -1,0 +1,517 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use szip_core::{any, extract, human_bytes, inplace, journal, pack, packmove, plan, sevenz};
+use tauri::{AppHandle, Emitter, State};
+
+#[derive(Default)]
+struct Jobs {
+    next: AtomicU64,
+    stops: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Startup {
+    open: Option<String>,
+    add: Vec<String>,
+    run: Option<String>,
+}
+
+fn read_list(f: Option<&String>) -> Vec<String> {
+    f.and_then(|f| {
+        let text = std::fs::read_to_string(f).ok();
+        let _ = std::fs::remove_file(f);
+        text
+    })
+    .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+fn startup() -> Startup {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--add") => Startup { open: None, add: read_list(args.get(1)), run: None },
+        Some("--pick") => Startup { open: args.get(1).cloned(), add: Vec::new(), run: Some("pick".into()) },
+        Some("--run") => Startup { open: args.get(2).cloned(), add: read_list(args.get(3)), run: args.get(1).cloned() },
+        _ => Startup { open: args.into_iter().next(), add: Vec::new(), run: None },
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Row {
+    name: String,
+    dir: bool,
+    size: u64,
+    packed: u64,
+    method: String,
+    modified: Option<u64>,
+    encrypted: bool,
+}
+
+fn default_out_of(archive: &Path) -> PathBuf {
+    let stem = archive.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "extracted".into());
+    archive.with_file_name(if archive.extension().is_some() { stem } else { format!("{stem} (extracted)") })
+}
+
+#[tauri::command]
+fn open_archive(path: String) -> Result<Value, String> {
+    let archive = std::path::absolute(&path).map_err(|e| e.to_string())?;
+    let o = any::open(&archive).map_err(|e| e.0)?;
+    let rows: Vec<Row> = o
+        .rows()
+        .into_iter()
+        .map(|e| Row { name: e.name, dir: e.is_dir, size: e.size, packed: e.packed, method: e.method, modified: e.modified, encrypted: e.encrypted })
+        .collect();
+    let out = default_out_of(&archive);
+    let running = match peek(&archive, &out) {
+        journal::Peek::Running { done, total, .. } => Some(json!({ "done": done, "total": total })),
+        _ => None,
+    };
+    let zip64 = matches!(&o, any::Opened::Zip(z) if z.index.zip64);
+    let solid = match &o {
+        any::Opened::SevenZ(s) => s.header.folders.len() < s.files(),
+        any::Opened::Rar(r) => r.solid,
+        _ => false,
+    };
+    Ok(json!({
+        "path": archive.display().to_string(),
+        "name": archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        "size": o.size(),
+        "zip64": zip64,
+        "format": o.kind().name(),
+        "solid": solid,
+        "inPlace": o.kind().in_place(),
+        "whyNotInPlace": if o.kind().in_place() { None } else { Some(any::RAR_IN_PLACE) },
+        "files": rows.iter().filter(|r| !r.dir).count(),
+        "unpacked": rows.iter().map(|r| r.size).sum::<u64>(),
+        "entries": rows,
+        "problems": o.problems().iter().map(|p| format!("{}: {}", p.name, p.error)).collect::<Vec<_>>(),
+        "defaultOut": out.display().to_string(),
+        "running": running,
+    }))
+}
+
+fn peek(archive: &Path, out: &Path) -> journal::Peek {
+    let jp = journal::paths(out);
+    match any::kind_for_run(archive, out) {
+        any::Kind::SevenZ => sevenz::inplace::peek(&jp),
+        _ => journal::peek(&jp),
+    }
+}
+
+#[tauri::command]
+fn plan_extract(archive: String, out: String, keep: Vec<String>) -> Result<Value, String> {
+    let (archive, out) = (PathBuf::from(&archive), PathBuf::from(&out));
+    match any::kind_for_run(&archive, &out) {
+        any::Kind::SevenZ => {
+            let r = sevenz::inplace::inspect(&archive, &out, &keep).map_err(|e| e.0)?;
+            return Ok(json!({
+                "fits": r.fits,
+                "ready": r.fits && r.problems.is_empty(),
+                "need": r.need,
+                "free": r.free,
+                "freeAfter": r.free_after as i64,
+                "unpacked": r.total_u,
+                "sameDrive": r.same,
+                "peak": r.peak_block.as_ref().map(|(n, s)| json!({ "name": n, "size": s })),
+                "keepCount": r.keep_count,
+                "keepExtra": r.keep_extra,
+                "running": r.running.as_ref().map(|x| json!({ "done": x.done, "total": x.total })),
+                "problems": r.problems.iter().map(|p| format!("{}: {}", p.name, p.error)).collect::<Vec<_>>(),
+                "text": sevenz::inplace::format_plan(&r),
+            }));
+        }
+        any::Kind::Rar => {
+            let o = any::open(&archive).map_err(|e| e.0)?;
+            let free = szip_core::fsx::volume(&out).free;
+            return Ok(json!({
+                "fits": false,
+                "ready": false,
+                "need": o.unpacked(),
+                "free": free,
+                "freeAfter": free as i64 - o.unpacked() as i64,
+                "unpacked": o.unpacked(),
+                "sameDrive": szip_core::fsx::same_volume(&archive, &out),
+                "peak": null,
+                "keepCount": 0,
+                "running": null,
+                "problems": o.problems().iter().map(|p| format!("{}: {}", p.name, p.error)).collect::<Vec<_>>(),
+                "text": any::RAR_IN_PLACE,
+            }));
+        }
+        any::Kind::Zip => {}
+    }
+    let r = plan::inspect(&archive, &out, &keep).map_err(|e| e.0)?;
+    Ok(json!({
+        "fits": r.fits,
+        "ready": r.fits && r.problems.is_empty(),
+        "need": r.need,
+        "free": r.free,
+        "freeAfter": r.free_after as i64,
+        "unpacked": r.total_u,
+        "sameDrive": r.same,
+        "peak": r.sim.peak_entry.as_ref().map(|(n, s)| json!({ "name": n, "size": s })),
+        "keepCount": r.keep_count,
+        "running": r.running.as_ref().map(|x| json!({ "done": x.done, "total": x.total })),
+        "problems": r.problems.iter().map(|p| format!("{}: {}", p.name, p.error)).collect::<Vec<_>>(),
+        "text": plan::format_plan(&r),
+    }))
+}
+
+#[tauri::command]
+fn free_space(path: String) -> u64 {
+    szip_core::fsx::volume(Path::new(&path)).free
+}
+
+#[tauri::command]
+fn suggest_archive(sources: Vec<String>, ext: Option<String>) -> Option<String> {
+    let ext = ext.unwrap_or_else(|| "szip".into());
+    let first = PathBuf::from(sources.first()?);
+    let dir = first.parent()?.to_path_buf();
+    let base = if sources.len() == 1 {
+        if first.is_dir() { first.file_name()?.to_string_lossy().into_owned() } else { first.file_stem()?.to_string_lossy().into_owned() }
+    } else {
+        dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Archive".into())
+    };
+    let mut target = dir.join(format!("{base}.{ext}"));
+    let mut n = 2;
+    while target.exists() {
+        target = dir.join(format!("{base} ({n}).{ext}"));
+        n += 1;
+    }
+    Some(target.display().to_string())
+}
+
+#[tauri::command]
+fn count_sources(sources: Vec<String>) -> Result<Value, String> {
+    let paths: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
+    let items = pack::collect(&paths, &[]).map_err(|e| e.0)?;
+    let dir = paths.first().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+    Ok(json!({
+        "files": items.iter().filter(|i| !i.is_dir).count(),
+        "folders": items.iter().filter(|i| i.is_dir).count(),
+        "bytes": items.iter().map(|i| i.size).sum::<u64>(),
+        "free": szip_core::fsx::volume(&dir).free,
+    }))
+}
+
+#[tauri::command]
+fn fit_window(window: tauri::WebviewWindow, height: f64) {
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let width = window.inner_size().map(|s| s.width as f64 / scale).unwrap_or(520.0);
+    let h = height.clamp(120.0, 640.0);
+    let _ = window.set_min_size(Some(tauri::LogicalSize::new(400.0, 120.0)));
+    let _ = window.set_size(tauri::LogicalSize::new(width, h));
+}
+
+#[tauri::command]
+fn show_window(window: tauri::WebviewWindow) {
+    if !window.is_visible().unwrap_or(false) {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+fn stop_job(jobs: State<Jobs>, id: u64) {
+    if let Some(s) = jobs.stops.lock().unwrap().get(&id) {
+        s.store(true, Relaxed);
+    }
+}
+
+#[tauri::command]
+fn set_title(window: tauri::WebviewWindow, title: String) {
+    let _ = window.set_title(&title);
+}
+
+#[tauri::command]
+fn minimize(window: tauri::WebviewWindow) {
+    let _ = window.minimize();
+}
+
+#[tauri::command]
+fn close_window(window: tauri::WebviewWindow) {
+    let _ = window.close();
+}
+
+#[derive(Clone, Default)]
+struct Sample {
+    packed: u64,
+    done_bytes: u64,
+    total_bytes: u64,
+    done_files: u64,
+    total_files: u64,
+    name: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct JobEvent {
+    id: u64,
+    state: &'static str,
+    packed: u64,
+    done_bytes: u64,
+    total_bytes: u64,
+    done_files: u64,
+    total_files: u64,
+    name: String,
+    message: String,
+    output: Option<String>,
+}
+
+enum Outcome {
+    Done { message: String, output: Option<String> },
+    Stopped(String),
+    Failed(String),
+}
+
+fn spawn_job(app: AppHandle, jobs: &Jobs, sample: impl Fn() -> Sample + Send + 'static, work: impl FnOnce(Arc<AtomicBool>) -> Outcome + Send + 'static) -> u64 {
+    let id = jobs.next.fetch_add(1, Relaxed) + 1;
+    let stop = Arc::new(AtomicBool::new(false));
+    jobs.stops.lock().unwrap().insert(id, stop.clone());
+    let finished = Arc::new(AtomicBool::new(false));
+    let (f2, app2) = (finished.clone(), app.clone());
+    std::thread::spawn(move || {
+        while !f2.load(Relaxed) {
+            let s = sample();
+            let _ = app2.emit("job", JobEvent { id, state: "running", packed: s.packed, done_bytes: s.done_bytes, total_bytes: s.total_bytes, done_files: s.done_files, total_files: s.total_files, name: s.name, message: String::new(), output: None });
+            std::thread::sleep(Duration::from_millis(160));
+        }
+    });
+    std::thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(stop))).unwrap_or_else(|_| Outcome::Failed("S-Zip hit an internal error; nothing was lost, run it again".into()));
+        finished.store(true, Relaxed);
+        std::thread::sleep(Duration::from_millis(200));
+        let (state, message, output) = match outcome {
+            Outcome::Done { message, output } => ("done", message, output),
+            Outcome::Stopped(m) => ("stopped", m, None),
+            Outcome::Failed(m) => ("failed", m, None),
+        };
+        let _ = app.emit("job", JobEvent { id, state, packed: 0, done_bytes: 0, total_bytes: 0, done_files: 0, total_files: 0, name: String::new(), message, output });
+    });
+    id
+}
+
+fn threads(writing: bool) -> usize {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    if writing { (cores / 2).clamp(1, 8) } else { cores }
+}
+
+fn plain_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: Option<PathBuf>) -> Result<u64, String> {
+    let o = any::open(&archive).map_err(|e| e.0)?;
+    let total_files = o.files();
+    let total_bytes = o.unpacked();
+    let progress = Arc::new(extract::Progress::default());
+    let p2 = progress.clone();
+    let sample = move || Sample { packed: 0, done_bytes: p2.bytes.load(Relaxed), total_bytes, done_files: p2.files.load(Relaxed), total_files, name: String::new() };
+    Ok(spawn_job(app, jobs, sample, move |stop| {
+        let stopped = |m: String| if stop.load(Relaxed) { Outcome::Stopped(String::new()) } else { Outcome::Failed(m) };
+        match out {
+            None => match o.test(&archive, threads(false), &progress, &stop) {
+                Ok(r) if r.problems.is_empty() => Outcome::Done { message: format!("{} files, {}. No errors.", plan::count(r.files), human_bytes(r.bytes)), output: None },
+                Ok(r) => Outcome::Failed(format!("{} problem{}:\n{}", r.problems.len(), if r.problems.len() == 1 { "" } else { "s" }, r.problems.iter().take(30).cloned().collect::<Vec<_>>().join("\n"))),
+                Err(e) => stopped(e.0),
+            },
+            Some(out) => match o.extract_to(&archive, &out, threads(true), &progress, &stop) {
+                Ok(r) => Outcome::Done { message: format!("{} files, {}.", plan::count(r.files), human_bytes(r.bytes)), output: Some(out.display().to_string()) },
+                Err(e) => stopped(e.0),
+            },
+        }
+    }))
+}
+
+trait Problems {
+    fn problem_lines(&self) -> Vec<String>;
+}
+
+impl Problems for plan::Report {
+    fn problem_lines(&self) -> Vec<String> {
+        self.problems.iter().take(15).map(|p| format!("{}: {}", p.name, p.error)).collect()
+    }
+}
+
+impl Problems for sevenz::inplace::Plan {
+    fn problem_lines(&self) -> Vec<String> {
+        self.problems.iter().take(15).map(|p| format!("{}: {}", p.name, p.error)).collect()
+    }
+}
+
+fn inplace_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: PathBuf, keep: Vec<String>) -> u64 {
+    let live = Arc::new(Mutex::new(Sample::default()));
+    let l2 = live.clone();
+    let sample = move || l2.lock().unwrap().clone();
+    let kind = any::kind_for_run(&archive, &out);
+    spawn_job(app, jobs, sample, move |stop| match kind {
+        any::Kind::SevenZ => run_inplace(&live, &stop, &out, keep, "7z", |o| sevenz::inplace::extract(&archive, &out, o)),
+        any::Kind::Rar => Outcome::Failed(format!("Not started: {}.", any::RAR_IN_PLACE)),
+        any::Kind::Zip => run_inplace(&live, &stop, &out, keep, "zip", |o| inplace::extract(&archive, &out, o)),
+    })
+}
+
+fn run_inplace<R: Problems>(live: &Mutex<Sample>, stop: &AtomicBool, out: &Path, keep: Vec<String>, _kind: &str, start: impl FnOnce(&inplace::Options<R>) -> std::result::Result<inplace::Done, inplace::Fail<R>>) -> Outcome {
+    {
+        let notes = Mutex::new(Vec::<String>::new());
+        let on_progress = |s: &inplace::Status| {
+            *live.lock().unwrap() = Sample { packed: 0, done_bytes: s.out_bytes, total_bytes: s.total_out, done_files: s.done as u64, total_files: s.total as u64, name: s.name.to_string() };
+        };
+        let opts: inplace::Options<R> = inplace::Options {
+            keep,
+            threads: threads(true),
+            stop,
+            confirm: &|_| true,
+            on_resume: &|done, total| notes.lock().unwrap().push(format!("Continued from {} of {}.", plan::count(done as u64), plan::count(total as u64))),
+            on_missing: &|names| notes.lock().unwrap().push(format!("{} files finished earlier are no longer in the folder (moved or deleted?).", names.len())),
+            on_progress: &on_progress,
+        };
+        let result = start(&opts);
+        let notes = notes.into_inner().unwrap().join(" ");
+        match result {
+            Ok(d) => {
+                let after = match d.kept {
+                    0 => "Archive deleted.".to_string(),
+                    1 => "Archive keeps 1 file.".to_string(),
+                    k => format!("Archive keeps {} files.", plan::count(k as u64)),
+                };
+                Outcome::Done { message: format!("{} files, {}. {after} {notes}", plan::count(d.total as u64), human_bytes(d.out_bytes)).trim().to_string(), output: Some(out.display().to_string()) }
+            }
+            Err(inplace::Fail::Refused { msg, report }) => Outcome::Failed(format!(
+                "Not started: {msg}.{}",
+                report.map(|r| format!("\n\n{}", r.problem_lines().join("\n"))).unwrap_or_default()
+            )),
+            Err(inplace::Fail::Stopped { msg, done, total }) => Outcome::Stopped(format!(
+                "{}{} of {} out. Extract again to continue.",
+                if msg.is_empty() { String::new() } else { format!("{msg}. ") },
+                plan::count(done as u64),
+                plan::count(total as u64)
+            )),
+            Err(inplace::Fail::Failed { msg, done, interrupted }) => Outcome::Failed(format!(
+                "{msg}.{}{}",
+                done.map(|(d, t)| format!(" {} of {} entries are out.", plan::count(d as u64), plan::count(t as u64))).unwrap_or_default(),
+                if interrupted { " The archive was being cut: extract again and it finishes that step first." } else { " Everything out so far is complete; the archive is a normal archive of the rest." }
+            )),
+        }
+    }
+}
+
+fn pack_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, sources: Vec<PathBuf>, method: pack::Method, level7: Option<i32>, move_files: bool) -> Result<u64, String> {
+    let items = pack::collect(&sources, &[archive.clone()]).map_err(|e| e.0)?;
+    let total_files = items.iter().filter(|i| !i.is_dir).count() as u64;
+    let total_bytes = items.iter().map(|i| i.size).sum();
+    let progress = Arc::new(pack::Progress::default());
+    let p2 = progress.clone();
+    let sample = move || Sample { packed: p2.bytes_out.load(Relaxed), done_bytes: p2.bytes_in.load(Relaxed), total_bytes, done_files: p2.files.load(Relaxed), total_files, name: String::new() };
+    let o = pack::Options { method, threads: threads(false), chunk: pack::Options::chunk_from_env(4 << 20) };
+    let seven = sevenz::write::is_7z_name(&archive);
+    let seven_level = match method {
+        pack::Method::Store => 0,
+        _ => level7.unwrap_or(1).clamp(1, 9) as u32,
+    };
+    if seven && move_files {
+        return Err("Deleting the originals as they go in works for zip archives only, for now".into());
+    }
+    Ok(spawn_job(app, jobs, sample, move |stop| {
+        let result = if seven {
+            sevenz::write::create(&archive, &sources, &sevenz::write::Options::new(seven_level, threads(false)), &stop, &progress).map(|r| (r, Vec::new()))
+        } else if move_files {
+            packmove::pack_move(&archive, &sources, &o, &stop, &progress, &|_| true)
+        } else {
+            pack::create(&archive, &sources, &o, &stop, &progress).map(|r| (r, Vec::new()))
+        };
+        match result {
+            Ok((r, kept_back)) => {
+                let pct = if r.bytes_in > 0 { r.bytes_out as f64 * 100.0 / r.bytes_in as f64 } else { 100.0 };
+                let mut message = format!(
+                    "{} files, {} to {} ({:.0}%).{}",
+                    plan::count(r.files as u64),
+                    human_bytes(r.bytes_in),
+                    human_bytes(r.bytes_out),
+                    pct,
+                    if move_files { " Originals deleted." } else { "" }
+                );
+                if !kept_back.is_empty() {
+                    message.push_str(&format!("\n\nChanged while read (archive has the older copy):\n{}", kept_back.join("\n")));
+                }
+                Outcome::Done { message, output: Some(archive.display().to_string()) }
+            }
+            Err(_) if stop.load(Relaxed) => Outcome::Stopped(if move_files { "Files already moved are safe in the archive. Add again to continue.".into() } else { String::new() }),
+            Err(e) => Outcome::Failed(e.0),
+        }
+    }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobRequest {
+    kind: String,
+    archive: String,
+    out: Option<String>,
+    #[serde(default)]
+    keep: Vec<String>,
+    #[serde(default)]
+    sources: Vec<String>,
+    method: Option<String>,
+    level: Option<i32>,
+    #[serde(default)]
+    move_files: bool,
+}
+
+#[tauri::command]
+fn start_job(app: AppHandle, jobs: State<Jobs>, req: JobRequest) -> Result<u64, String> {
+    let archive = std::path::absolute(&req.archive).map_err(|e| e.to_string())?;
+    match req.kind.as_str() {
+        "test" => plain_job(app, &jobs, archive, None),
+        "extract" => plain_job(app, &jobs, archive, Some(PathBuf::from(req.out.ok_or("no destination")?))),
+        "inplace" => Ok(inplace_job(app, &jobs, archive, PathBuf::from(req.out.ok_or("no destination")?), req.keep)),
+        "pack" => {
+            let name = match req.method.as_deref().unwrap_or("deflate") {
+                "lzma2" => "deflate",
+                m => m,
+            };
+            let method = pack::parse_method(name, req.level).map_err(|e| e.0)?;
+            pack_job(app, &jobs, archive, req.sources.iter().map(PathBuf::from).collect(), method, req.level, req.move_files)
+        }
+        k => Err(format!("unknown job {k}")),
+    }
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let args: Vec<String> = std::env::args().collect();
+            let action = match args.get(1).map(String::as_str) {
+                Some("--run") => args.get(2).cloned().unwrap_or_default(),
+                Some("--pick") => "pick".into(),
+                _ => String::new(),
+            };
+            let size = match action.as_str() {
+                "x" | "test" | "add" => Some((520.0, 292.0)),
+                "extract" | "pick" | "plan" => Some((560.0, 520.0)),
+                _ => None,
+            };
+            if let Some(w) = tauri::Manager::get_webview_window(app, "main") {
+                if let Some((wd, ht)) = size {
+                    let _ = w.set_size(tauri::LogicalSize::new(wd, ht));
+                    let _ = w.set_min_size(Some(tauri::LogicalSize::new(400.0, 120.0)));
+                    let _ = w.center();
+                }
+                if action.is_empty() {
+                    let _ = w.show();
+                }
+            }
+            Ok(())
+        })
+        .plugin(tauri_plugin_dialog::init())
+        .manage(Jobs::default())
+        .invoke_handler(tauri::generate_handler![set_title, minimize, close_window, startup, open_archive, plan_extract, free_space, suggest_archive, count_sources, show_window, fit_window, start_job, stop_job])
+        .run(tauri::generate_context!())
+        .expect("S-Zip could not start its window");
+}

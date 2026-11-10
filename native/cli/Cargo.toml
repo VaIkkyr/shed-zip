@@ -1,0 +1,14 @@
+[package]
+name = "szip"
+description = "S-Zip command line"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "szip"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1.0.154"
+szip-core = { path = "../core" }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }

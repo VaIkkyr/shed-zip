@@ -1,0 +1,500 @@
+use crate::crash::{crash_point, observe_archive};
+use crate::decode::{decode_to, Scratch};
+use crate::extract::create_file;
+use crate::fsx::{self, fsync_path, remove_retry, rename_retry, write_all_at};
+use crate::index::{local_data_start, read_at, set_spans, Entry};
+use crate::journal::{self, Loaded, Meta, Paths, Phase, ProgressWriter, State};
+use crate::names::{windows_parts, PART_SUFFIX};
+use crate::plan::{self, keep_path, limits, resolve_keep, should_seal, Report};
+use crate::wintime::system_time;
+use crate::zipwrite::{build_tail, with_offset};
+use crate::{err, human_bytes, Error};
+use rayon::prelude::*;
+use std::collections::HashSet;
+use std::fs::{self, File, FileTimes, OpenOptions};
+use std::io::{self, Write};
+use std::os::windows::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+const ENTRY_MARGIN: u64 = 256 << 20;
+
+pub enum Fail<R = Report> {
+    Refused { msg: String, report: Option<Box<R>> },
+    Stopped { msg: String, done: usize, total: usize },
+    Failed { msg: String, done: Option<(usize, usize)>, interrupted: bool },
+}
+
+impl<R> From<Error> for Fail<R> {
+    fn from(e: Error) -> Self {
+        Fail::Failed { msg: e.0, done: None, interrupted: false }
+    }
+}
+
+impl<R> From<io::Error> for Fail<R> {
+    fn from(e: io::Error) -> Self {
+        Fail::Failed { msg: e.to_string(), done: None, interrupted: false }
+    }
+}
+
+pub struct Done {
+    pub total: usize,
+    pub out_bytes: u64,
+    pub kept: usize,
+}
+
+pub struct Status<'a> {
+    pub done: usize,
+    pub total: usize,
+    pub out_bytes: u64,
+    pub total_out: u64,
+    pub archive_len: u64,
+    pub free: u64,
+    pub name: &'a str,
+}
+
+pub struct Options<'a, R = Report> {
+    pub keep: Vec<String>,
+    pub threads: usize,
+    pub stop: &'a AtomicBool,
+    pub confirm: &'a dyn Fn(&R) -> bool,
+    pub on_resume: &'a dyn Fn(usize, usize),
+    pub on_missing: &'a dyn Fn(&[String]),
+    pub on_progress: &'a dyn Fn(&Status),
+}
+
+fn refused(msg: &str, report: Report) -> Fail {
+    Fail::Refused { msg: msg.into(), report: Some(Box::new(report)) }
+}
+
+pub fn extract(archive: &Path, out: &Path, o: &Options) -> Result<Done, Fail> {
+    let archive = std::path::absolute(archive)?;
+    let out = std::path::absolute(out)?;
+    let jp = journal::paths(&out);
+    let state = match journal::load(&jp, Some(&archive))? {
+        Loaded::Stale => {
+            fs::remove_dir_all(&jp.dir)?;
+            None
+        }
+        Loaded::None => None,
+        Loaded::State(s) => Some(s),
+    };
+    let state = match state {
+        Some(s) => {
+            if !o.keep.is_empty() {
+                let (asked, _) = resolve_keep(&s.entries, &o.keep);
+                let a: HashSet<&String> = asked.iter().collect();
+                let had: HashSet<&String> = s.meta.keep.iter().collect();
+                if a != had {
+                    return Err(Fail::Failed {
+                        msg: "a run on this archive is already in progress with other files to keep; run it again without --keep to carry on".into(),
+                        done: None,
+                        interrupted: false,
+                    });
+                }
+            }
+            (o.on_resume)(s.entries.iter().filter(|e| e.lho >= s.progress.cut_at).count(), s.entries.len());
+            s
+        }
+        None => {
+            let report = plan::inspect(&archive, &out, &o.keep)?;
+            if !report.problems.is_empty() {
+                return Err(refused("the archive cannot be extracted safely", report));
+            }
+            if !report.fits {
+                return Err(refused("there is not enough free space", report));
+            }
+            if report.index.entries.is_empty() {
+                return Err(refused("the archive is empty", report));
+            }
+            if !(o.confirm)(&report) {
+                return Err(Fail::Refused { msg: "cancelled".into(), report: None });
+            }
+            fs::create_dir_all(&out)?;
+            remove_retry(&keep_path(&archive))?;
+            journal::create(&jp, &archive, &report.index, &report.keep_names)?
+        }
+    };
+    run(&archive, &out, &jp, state, o)
+}
+
+enum Res {
+    Ok,
+    Skipped,
+    Err(Error),
+}
+
+fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options) -> Result<Done, Fail> {
+    let State { meta, index_bytes, mut entries, progress: last } = state;
+    let comment = journal::hex_decode(&meta.comment);
+    set_spans(&mut entries, meta.cd_off);
+    for e in entries.iter_mut() {
+        let parts = windows_parts(&e.name).map_err(|why| err(format!("\"{}\" {}", e.name, why)))?;
+        e.parts = parts;
+    }
+    let entries = entries;
+    let keep: HashSet<String> = meta.keep.iter().cloned().collect();
+    let total = entries.len();
+    let total_out: u64 = entries.iter().map(|e| e.size).sum();
+    let lim = limits();
+    let kp = keep_path(archive);
+    let remaining = |x: u64| entries.iter().filter(move |e| e.lho < x).map(|e| e.raw.as_slice());
+    let done_count = |x: u64| total - entries.iter().filter(|e| e.lho < x).count();
+    let kept_from = |x: u64| {
+        let mut v: Vec<&Entry> = entries.iter().filter(|e| keep.contains(&e.name) && e.lho >= x).collect();
+        v.sort_by(|a, b| b.lho.cmp(&a.lho));
+        v
+    };
+    let keep_len = |x: u64| kept_from(x).iter().map(|e| e.span_end - e.lho).sum::<u64>();
+    let mut progress = ProgressWriter::open(jp, last)?;
+    let (mut phase, mut cut_at) = (last.phase, last.cut_at);
+
+    if phase == Phase::Finishing {
+        swap_in_keep(archive, &kp)?;
+        drop(progress);
+        fs::remove_dir_all(&jp.dir)?;
+        return Ok(Done { total, out_bytes: total_out, kept: keep.len() });
+    }
+    if !archive.exists() {
+        if phase == Phase::Sealed && done_count(cut_at) == total && keep.is_empty() {
+            finish(archive, jp, progress)?;
+            return Ok(Done { total, out_bytes: total_out, kept: 0 });
+        }
+        return Err(err("the archive is missing, but the journal says some of its files are still in it").into());
+    }
+    let mut fh = open_rw(archive)?;
+    if phase == Phase::Cutting {
+        seal(&fh, cut_at, remaining(cut_at), &comment).map_err(|e| Fail::Failed { msg: e.0, done: None, interrupted: true })?;
+        progress.write(Phase::Sealed, cut_at)?;
+        phase = Phase::Sealed;
+        fh = reopen(fh, archive)?;
+    }
+    verify_archive(&fh, &meta, &index_bytes, phase, cut_at, remaining(cut_at), &comment)?;
+    let missing = recover_done(out, &entries, cut_at);
+    if !missing.is_empty() {
+        (o.on_missing)(&missing);
+    }
+    let mut keep_file: Option<File> = None;
+    let mut keep_pos = 0;
+    if !keep.is_empty() {
+        keep_pos = keep_len(cut_at);
+        let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&kp)?;
+        if f.metadata()?.len() < keep_pos {
+            return Err(err(format!("\"{}\" is shorter than the journal says: kept files may be missing from it, so nothing was touched", kp.display())).into());
+        }
+        f.set_len(keep_pos)?;
+        f.sync_all()?;
+        keep_file = Some(f);
+    }
+
+    let mut todo: Vec<&Entry> = entries.iter().filter(|e| e.lho < cut_at).collect();
+    todo.sort_by(|a, b| b.lho.cmp(&a.lho));
+    let mut out_bytes: u64 = entries.iter().filter(|e| e.lho >= cut_at).map(|e| e.size).sum();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads.max(1)).build().map_err(|e| err(e.to_string()))?;
+    let stop = o.stop;
+    let mut i = 0;
+    while i < todo.len() {
+        if stop.load(Relaxed) {
+            return Err(Fail::Stopped { msg: String::new(), done: done_count(cut_at), total });
+        }
+        let free = fsx::volume(out).free;
+        let mut batch: Vec<&Entry> = Vec::new();
+        let (mut span, mut need) = (0u64, ENTRY_MARGIN);
+        while i + batch.len() < todo.len() {
+            let e = todo[i + batch.len()];
+            let add = if e.is_dir { 0 } else { e.size } + if keep.contains(&e.name) { e.span_end - e.lho } else { 0 };
+            if need + add > free {
+                if batch.is_empty() {
+                    let msg = format!(
+                        "not enough free space for \"{}\": it needs {} with {} spare, and {} is free",
+                        e.name,
+                        human_bytes(add + ENTRY_MARGIN),
+                        human_bytes(ENTRY_MARGIN),
+                        human_bytes(free)
+                    );
+                    return Err(Fail::Stopped { msg, done: done_count(cut_at), total });
+                }
+                break;
+            }
+            batch.push(e);
+            span += e.span_end - e.lho;
+            need += add;
+            if should_seal(span, batch.len(), &lim) {
+                break;
+            }
+        }
+        for _ in &batch {
+            observe_archive(archive);
+        }
+        let results: Vec<Res> = pool.install(|| {
+            batch
+                .par_iter()
+                .map_init(
+                    || (File::open(archive), Scratch::default()),
+                    |(f, s), e| {
+                        if stop.load(Relaxed) {
+                            return Res::Skipped;
+                        }
+                        let f = match f.as_ref() {
+                            Ok(f) => f,
+                            Err(x) => return Res::Err(err(format!("cannot read the archive ({x})"))),
+                        };
+                        match extract_one(f, s, e, out) {
+                            Ok(()) => Res::Ok,
+                            Err(x) => Res::Err(x),
+                        }
+                    },
+                )
+                .collect()
+        });
+        let good = results.iter().take_while(|r| matches!(r, Res::Ok)).count();
+        for (k, e) in batch.iter().enumerate().skip(good) {
+            if matches!(results[k], Res::Ok) && !e.is_dir {
+                if let Ok(t) = target_path(out, e) {
+                    let _ = remove_retry(&t);
+                }
+            }
+        }
+        for e in &batch[..good] {
+            if keep.contains(&e.name) {
+                let kf = keep_file.as_ref().expect("keep file is open while entries are kept");
+                let len = e.span_end - e.lho;
+                copy_range(&fh, e.lho, len, kf, keep_pos)?;
+                kf.sync_all()?;
+                keep_pos += len;
+                crash_point("kept-copied", None);
+            }
+            out_bytes += e.size;
+        }
+        if good > 0 {
+            let lowest = batch[good - 1].lho;
+            let x = if entries.iter().any(|e| e.lho < lowest) { lowest } else { 0 };
+            progress.write(Phase::Cutting, x)?;
+            crash_point("cutting-recorded", None);
+            let cut = seal(&fh, x, remaining(x), &comment).and_then(|_| progress.write(Phase::Sealed, x));
+            if let Err(e) = cut {
+                return Err(Fail::Failed { msg: e.0, done: Some((done_count(cut_at), total)), interrupted: true });
+            }
+            cut_at = x;
+            fh = reopen(fh, archive)?;
+            crash_point("sealed-recorded", Some(archive));
+        }
+        let name = batch.get(good.max(1) - 1).map(|e| e.name.as_str()).unwrap_or("");
+        (o.on_progress)(&Status {
+            done: done_count(cut_at),
+            total,
+            out_bytes,
+            total_out,
+            archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0),
+            free: fsx::volume(out).free,
+            name,
+        });
+        if good < batch.len() {
+            return Err(match &results[good] {
+                Res::Err(e) => Fail::Failed { msg: e.0.clone(), done: Some((done_count(cut_at), total)), interrupted: false },
+                _ => Fail::Stopped { msg: String::new(), done: done_count(cut_at), total },
+            });
+        }
+        i += batch.len();
+    }
+    drop(fh);
+    if let Some(kf) = keep_file {
+        let mut raws: Vec<Vec<u8>> = Vec::new();
+        let mut off = 0u64;
+        for e in kept_from(0) {
+            raws.push(with_offset(e, off));
+            off += e.span_end - e.lho;
+        }
+        let tail = build_tail(raws.iter().map(|r| r.as_slice()), off, &comment);
+        write_all_at(&kf, &tail, off)?;
+        kf.sync_all()?;
+        kf.set_len(off + tail.len() as u64)?;
+        kf.sync_all()?;
+        drop(kf);
+        crash_point("keep-sealed", None);
+        progress.write(Phase::Finishing, 0)?;
+        crash_point("finishing-recorded", None);
+        swap_in_keep(archive, &kp)?;
+        drop(progress);
+        fs::remove_dir_all(&jp.dir)?;
+        return Ok(Done { total, out_bytes, kept: raws.len() });
+    }
+    finish(archive, jp, progress)?;
+    Ok(Done { total, out_bytes, kept: 0 })
+}
+
+struct FirstWrite<'a> {
+    inner: &'a mut File,
+    fired: bool,
+}
+
+impl Write for FirstWrite<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if !self.fired {
+            self.fired = true;
+            crash_point("mid-write", None);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn target_path(out: &Path, e: &Entry) -> Result<PathBuf, Error> {
+    let mut t = out.to_path_buf();
+    for p in &e.parts {
+        t.push(p);
+    }
+    match t.strip_prefix(out) {
+        Ok(rel) if !rel.as_os_str().is_empty() => Ok(t),
+        _ => Err(err(format!("\"{}\" would land outside the output folder", e.name))),
+    }
+}
+
+pub fn part_path(target: &Path) -> PathBuf {
+    let mut s = target.as_os_str().to_os_string();
+    s.push(PART_SUFFIX);
+    PathBuf::from(s)
+}
+
+fn extract_one(f: &File, s: &mut Scratch, e: &Entry, out: &Path) -> Result<(), Error> {
+    let ds = local_data_start(f, e).map_err(|x| err(format!("\"{}\": {}", e.name, x)))?;
+    crash_point("entry-start", None);
+    let target = target_path(out, e)?;
+    if e.is_dir {
+        fs::create_dir_all(&target)?;
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let part = part_path(&target);
+    let mut entry = e.clone();
+    entry.data_start = ds;
+    let mut w = create_file(&part)?;
+    let written = (|| -> Result<(), Error> {
+        {
+            let mut fw = FirstWrite { inner: &mut w, fired: false };
+            decode_to(f, &entry, &mut fw, s)?;
+        }
+        if let Some(t) = system_time(e.mtime) {
+            w.set_times(FileTimes::new().set_modified(t))?;
+        }
+        w.sync_all()?;
+        Ok(())
+    })();
+    drop(w);
+    if let Err(x) = written {
+        let _ = fs::remove_file(&part);
+        return Err(x);
+    }
+    crash_point("written", None);
+    rename_retry(&part, &target)?;
+    fsync_path(&target)?;
+    crash_point("renamed", None);
+    Ok(())
+}
+
+fn open_rw(p: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).open(p)
+}
+
+fn reopen(fh: File, p: &Path) -> io::Result<File> {
+    drop(fh);
+    open_rw(p)
+}
+
+fn seal<'a>(fh: &File, cut: u64, raws: impl Iterator<Item = &'a [u8]>, comment: &[u8]) -> Result<(), Error> {
+    let tail = build_tail(raws, cut, comment);
+    let half = tail.len() / 2;
+    write_all_at(fh, &tail[..half], cut)?;
+    crash_point("tail-half", None);
+    write_all_at(fh, &tail[half..], cut + half as u64)?;
+    fh.sync_all()?;
+    crash_point("tail-written", None);
+    fh.set_len(cut + tail.len() as u64)?;
+    fh.sync_all()?;
+    crash_point("truncated", None);
+    Ok(())
+}
+
+fn verify_archive<'a>(fh: &File, meta: &Meta, index_bytes: &[u8], phase: Phase, cut_at: u64, raws: impl Iterator<Item = &'a [u8]>, comment: &[u8]) -> Result<(), Error> {
+    let size = fh.metadata()?.len();
+    let (at, expected) = if phase == Phase::Original { (meta.cd_off, index_bytes.to_vec()) } else { (cut_at, build_tail(raws, cut_at, comment)) };
+    let ok = size == at + expected.len() as u64 && read_at(fh, at, expected.len()).map(|b| b == expected).unwrap_or(false);
+    if !ok {
+        return Err(err("the archive is not as the last run left it (changed or replaced?), so nothing was touched"));
+    }
+    Ok(())
+}
+
+pub fn crc_of_file(p: &Path) -> io::Result<u32> {
+    let f = File::open(p)?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut h = crc32fast::Hasher::new();
+    let mut pos = 0u64;
+    loop {
+        let n = f.seek_read(&mut buf, pos)?;
+        if n == 0 {
+            return Ok(h.finalize());
+        }
+        h.update(&buf[..n]);
+        pos += n as u64;
+    }
+}
+
+fn recover_done(out: &Path, entries: &[Entry], cut_at: u64) -> Vec<String> {
+    let mut missing = Vec::new();
+    for e in entries.iter().filter(|e| e.lho >= cut_at && !e.is_dir) {
+        let Ok(target) = target_path(out, e) else { continue };
+        if fs::metadata(&target).map(|m| m.is_file() && m.len() == e.size).unwrap_or(false) {
+            continue;
+        }
+        let part = part_path(&target);
+        let part_ok = fs::metadata(&part).map(|m| m.len() == e.size).unwrap_or(false) && crc_of_file(&part).ok() == Some(e.crc);
+        if part_ok && rename_retry(&part, &target).is_ok() && fsync_path(&target).is_ok() {
+            continue;
+        }
+        missing.push(e.name.clone());
+    }
+    missing
+}
+
+fn finish(archive: &Path, jp: &Paths, progress: ProgressWriter) -> Result<(), Fail> {
+    crash_point("before-delete", None);
+    remove_retry(archive)?;
+    crash_point("archive-deleted", None);
+    drop(progress);
+    fs::remove_dir_all(&jp.dir)?;
+    Ok(())
+}
+
+pub fn swap_in_keep(archive: &Path, kp: &Path) -> io::Result<()> {
+    if !kp.exists() {
+        return Ok(());
+    }
+    remove_retry(archive)?;
+    crash_point("archive-deleted", None);
+    rename_retry(kp, archive)?;
+    fsync_path(archive)?;
+    crash_point("keep-renamed", None);
+    Ok(())
+}
+
+pub fn copy_range(from: &File, pos: u64, len: u64, to: &File, to_pos: u64) -> Result<(), Error> {
+    let mut buf = vec![0u8; (8u64 << 20).min(len.max(1)) as usize];
+    let mut done = 0u64;
+    while done < len {
+        let want = buf.len().min((len - done) as usize);
+        let n = from.seek_read(&mut buf[..want], pos + done)?;
+        if n == 0 {
+            return Err(err("the archive ended in the middle of an entry to keep"));
+        }
+        write_all_at(to, &buf[..n], to_pos + done)?;
+        done += n as u64;
+    }
+    Ok(())
+}

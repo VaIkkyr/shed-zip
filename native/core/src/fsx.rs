@@ -1,0 +1,131 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::FileExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use windows_sys::Win32::Storage::FileSystem::{
+    FileStandardInfo, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetFileInformationByHandleEx, GetVolumePathNameW, FILE_STANDARD_INFO,
+};
+
+pub fn write_all_at(f: &File, mut buf: &[u8], mut pos: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = f.seek_write(buf, pos)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "nothing could be written"));
+        }
+        buf = &buf[n..];
+        pos += n as u64;
+    }
+    Ok(())
+}
+
+pub fn write_durable(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut f = File::create(path)?;
+    f.write_all(data)?;
+    f.sync_all()
+}
+
+pub fn fsync_path(path: &Path) -> io::Result<()> {
+    OpenOptions::new().write(true).open(path)?.sync_all()
+}
+
+fn busy(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33))
+}
+
+pub fn retry<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match op() {
+            Err(e) if tries < 40 && busy(&e) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => return r,
+        }
+    }
+}
+
+pub fn rename_retry(from: &Path, to: &Path) -> io::Result<()> {
+    retry(|| fs::rename(from, to))
+}
+
+pub fn remove_retry(path: &Path) -> io::Result<()> {
+    retry(|| match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    })
+}
+
+pub fn existing_ancestor(p: &Path) -> PathBuf {
+    let mut cur = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    while !cur.exists() {
+        match cur.parent() {
+            Some(up) => cur = up.to_path_buf(),
+            None => break,
+        }
+    }
+    cur
+}
+
+fn wide(p: &Path) -> Vec<u16> {
+    p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub fn volume_root(p: &Path) -> Option<String> {
+    let w = wide(&existing_ancestor(p));
+    let mut buf = vec![0u16; 1024];
+    let ok = unsafe { GetVolumePathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if ok == 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]).to_lowercase())
+}
+
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    match (volume_root(a), volume_root(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+pub struct Volume {
+    pub free: u64,
+    pub cluster: u64,
+}
+
+pub fn volume(dir: &Path) -> Volume {
+    let at = existing_ancestor(dir);
+    let mut free = 0u64;
+    let w = wide(&at);
+    unsafe {
+        GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut());
+    }
+    let mut cluster = 4096u64;
+    if let Some(root) = volume_root(&at) {
+        let r: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        let (mut spc, mut bps, mut nf, mut tc) = (0u32, 0u32, 0u32, 0u32);
+        if unsafe { GetDiskFreeSpaceW(r.as_ptr(), &mut spc, &mut bps, &mut nf, &mut tc) } != 0 && spc > 0 && bps > 0 {
+            cluster = spc as u64 * bps as u64;
+        }
+    }
+    if let Some(fake) = std::env::var("SHEDZIP_TEST_FREE").ok().and_then(|v| v.parse().ok()) {
+        free = fake;
+    }
+    Volume { free, cluster }
+}
+
+pub fn allocated(path: &Path) -> io::Result<u64> {
+    let f = File::open(path)?;
+    let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(f.as_raw_handle() as _, FileStandardInfo, &mut info as *mut _ as *mut _, std::mem::size_of::<FILE_STANDARD_INFO>() as u32)
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.AllocationSize as u64)
+}
