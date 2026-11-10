@@ -704,16 +704,12 @@ function onJob(p) {
   if (!j || p.id !== j.id) return;
   if (p.state === 'running') {
     const now = performance.now();
-    if (j.last && p.doneBytes >= j.last.b) {
-      const dt = (now - j.last.t) / 1000;
-      if (dt > 0.05) {
-        const inst = (p.doneBytes - j.last.b) / dt;
-        j.rate = j.rate ? j.rate * 0.85 + inst * 0.15 : inst;
-        j.last = { t: now, b: p.doneBytes };
-      }
-    } else {
-      j.last = { t: now, b: p.doneBytes };
-    }
+    const w = j.window || (j.window = []);
+    if (w.length && p.doneBytes < w[w.length - 1].b) w.length = 0;
+    w.push({ t: now, b: p.doneBytes });
+    while (w.length > 2 && now - w[1].t > 30000) w.shift();
+    const dt = (now - w[0].t) / 1000;
+    if (dt >= 2) j.rate = (p.doneBytes - w[0].b) / dt;
     j.p = p;
     updateJob();
   } else {
@@ -805,7 +801,6 @@ function updateJob() {
   const set = (id, v) => { const el = $(`#${id}`); if (el) el.textContent = v; };
   const elapsed = (performance.now() - j.started) / 1000;
   set('jElapsed', clock(elapsed));
-  if (elapsed > 1 && p.doneBytes > 0) j.rate = p.doneBytes / elapsed;
   const pct = p.totalBytes > 0 ? Math.min(100, (p.doneBytes / p.totalBytes) * 100) : 0;
   if (p.totalBytes > 0) {
     $('#jMeter').classList.remove('busy');
