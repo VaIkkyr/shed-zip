@@ -7,6 +7,7 @@ pub mod index;
 pub mod inplace;
 pub mod journal;
 pub mod names;
+pub mod ondemand;
 pub mod pack;
 pub mod packmove;
 pub mod plan;

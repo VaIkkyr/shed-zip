@@ -89,7 +89,7 @@ fn parse() -> std::result::Result<Args, (String, i32)> {
         }
     }
     let (Some(cmd), Some(archive)) = (pos.first().cloned(), pos.get(1).cloned()) else { return Err((HELP.into(), 1)) };
-    if !matches!(cmd.as_str(), "list" | "test" | "plan" | "extract" | "x" | "a" | "_create-bench" | "_blocks") || (cmd != "a" && pos.len() > 3) {
+    if !matches!(cmd.as_str(), "list" | "test" | "plan" | "extract" | "x" | "mount" | "a" | "_create-bench" | "_blocks") || (cmd != "a" && pos.len() > 3) {
         return Err((HELP.into(), 1));
     }
     let sources: Vec<PathBuf> = if cmd == "a" { pos[2..].iter().map(PathBuf::from).chain(listed).collect() } else { Vec::new() };
@@ -577,6 +577,26 @@ fn run() -> Result<i32> {
                 secs,
                 report.bytes as f64 / 1048576.0 / secs.max(0.001),
                 args.threads
+            );
+            Ok(0)
+        }
+        "mount" => {
+            let o = sevenz::open(&archive)?;
+            let (done, h) = watch(progress.clone(), o.files() as u64, o.unpacked());
+            let report = szip_core::ondemand::mount(&archive, &o, &out, args.threads, &progress, &STOP, |d| {
+                println!("Ready: {} files shown in {} after {:.2} s", count(o.files() as u64), out.display(), d.as_secs_f64());
+            });
+            done.store(true, Ordering::Relaxed);
+            let _ = h.join();
+            let report = report?;
+            let secs = started.elapsed().as_secs_f64();
+            println!(
+                "Filled in {} files, {} in {:.1} s ({} opened before they were reached; shown after {:.2} s).",
+                count(report.files),
+                human_bytes(report.bytes),
+                secs,
+                count(report.served),
+                report.ready.as_secs_f64()
             );
             Ok(0)
         }
