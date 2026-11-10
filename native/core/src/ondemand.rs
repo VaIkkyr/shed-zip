@@ -391,8 +391,23 @@ impl Drop for Root {
     }
 }
 
+fn release_leftover(out: &Path) {
+    let w = wide(out);
+    let mut info: CF_SYNC_ROOT_PROVIDER_INFO = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<CF_SYNC_ROOT_PROVIDER_INFO>() as u32;
+    if unsafe { CfGetSyncRootInfoByPath(PCWSTR(w.as_ptr()), CF_SYNC_ROOT_INFO_PROVIDER, &mut info as *mut _ as *mut _, size, None) }.is_err() {
+        return;
+    }
+    let end = info.ProviderName.iter().position(|&c| c == 0).unwrap_or(info.ProviderName.len());
+    if String::from_utf16_lossy(&info.ProviderName[..end]) == "S-Zip" {
+        let _ = unsafe { CfUnregisterSyncRoot(PCWSTR(w.as_ptr())) };
+    }
+}
 pub fn mount(archive: &Path, src: &dyn Source, out: &Path, threads: usize, progress: &Progress, stop: &AtomicBool, ready: impl FnOnce(Duration)) -> Result<Report> {
     let t0 = Instant::now();
+    if out.exists() {
+        release_leftover(out);
+    }
     if out.exists() && fs::read_dir(out)?.next().is_some() {
         return Err(err(format!("the output folder is not empty: {}", out.display())));
     }
