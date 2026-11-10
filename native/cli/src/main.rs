@@ -588,11 +588,19 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         "mount" => {
-            let o = sevenz::open(&archive)?;
-            let (done, h) = watch(progress.clone(), o.files() as u64, o.unpacked());
-            let report = szip_core::ondemand::mount(&archive, &o, &out, args.threads, &progress, &STOP, |d| {
-                println!("Ready: {} files shown in {} after {:.2} s", count(o.files() as u64), out.display(), d.as_secs_f64());
-            });
+            let o = any::open(&archive)?;
+            if !o.problems().is_empty() {
+                eprintln!("The archive cannot be opened safely ({} problems).", o.problems().len());
+                return Ok(2);
+            }
+            let (done, h) = watch(progress.clone(), o.files(), o.unpacked());
+            let files = o.files();
+            let ready = |d: Duration| println!("Ready: {} files shown in {} after {:.2} s", count(files), out.display(), d.as_secs_f64());
+            let report = match &o {
+                any::Opened::SevenZ(s) => szip_core::ondemand::mount(&archive, &szip_core::ondemand::SevenSource::new(s), &out, args.threads, &progress, &STOP, ready),
+                any::Opened::Fast(f) => szip_core::ondemand::mount(&archive, &szip_core::ondemand::FastSource::new(f), &out, args.threads, &progress, &STOP, ready),
+                _ => Err(szip_core::err("only .szip and .7z archives open as a folder for now")),
+            };
             done.store(true, Ordering::Relaxed);
             let _ = h.join();
             let report = report?;
