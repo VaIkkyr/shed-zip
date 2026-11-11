@@ -758,6 +758,7 @@ function drawJob() {
     return;
   }
   clearInterval(j.tick);
+  if (j.closeAfter) return invoke('close_window');
   invoke('set_title', { title: 'S-ZIP' });
   const mark = j.state === 'done' ? `<div class="mark ok">${I.check}</div>` : j.state === 'stopped' ? `<div class="mark stop">${I.stop}</div>` : `<div class="mark no">${I.close}</div>`;
   const head = j.state === 'done' ? 'Done' : j.state === 'stopped' ? 'Stopped' : 'Failed';
@@ -785,6 +786,25 @@ function drawJob() {
     }
   };
   $('#jOk').focus();
+}
+
+function askClose() {
+  const j = S.job;
+  const foot = $('#jStop') && $('#jStop').parentElement;
+  if (!j || j.state !== 'running' || !foot) return;
+  foot.innerHTML = `<span class="closeask">Still working. Stop now? What is done is kept and the next run carries on.</span><button class="btn" id="jKeep">Keep going</button><button class="btn primary" id="jQuit">Stop and close</button>`;
+  $('#jKeep').onclick = () => {
+    foot.innerHTML = '<button class="btn" id="jStop">Cancel</button>';
+    $('#jStop').onclick = () => { invoke('stop_job', { id: j.id }); $('#jStop').disabled = true; $('#jStop').textContent = 'Stopping'; };
+  };
+  $('#jQuit').onclick = () => {
+    j.closeAfter = true;
+    invoke('stop_job', { id: j.id });
+    $('#jQuit').disabled = true;
+    $('#jQuit').textContent = 'Stopping';
+    $('#jKeep').disabled = true;
+  };
+  $('#jKeep').focus();
 }
 
 function clock(s) {
@@ -982,6 +1002,7 @@ new MutationObserver(() => {
 
 (async () => {
   listen('job', (e) => onJob(e.payload));
+  listen('close-asked', () => askClose());
   wireDrops();
   render();
   try {

@@ -14,6 +14,7 @@ use tauri::{AppHandle, Emitter, State};
 struct Jobs {
     next: AtomicU64,
     stops: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    running: Arc<AtomicU64>,
 }
 
 #[derive(Serialize)]
@@ -309,6 +310,8 @@ fn spawn_job(app: AppHandle, jobs: &Jobs, sample: impl Fn() -> Sample + Send + '
     jobs.stops.lock().unwrap().insert(id, stop.clone());
     let finished = Arc::new(AtomicBool::new(false));
     let (f2, app2) = (finished.clone(), app.clone());
+    let running = jobs.running.clone();
+    running.fetch_add(1, Relaxed);
     std::thread::spawn(move || {
         while !f2.load(Relaxed) {
             let s = sample();
@@ -325,6 +328,7 @@ fn spawn_job(app: AppHandle, jobs: &Jobs, sample: impl Fn() -> Sample + Send + '
             Outcome::Stopped(m) => ("stopped", m, None),
             Outcome::Failed(m) => ("failed", m, None),
         };
+        running.fetch_sub(1, Relaxed);
         let _ = app.emit("job", JobEvent { id, state, packed: 0, done_bytes: 0, total_bytes: 0, done_files: 0, total_files: 0, name: String::new(), message, output });
     });
     id
@@ -571,6 +575,17 @@ fn main() {
         })
         .plugin(tauri_plugin_dialog::init())
         .manage(Jobs::default())
+        .on_window_event(|w, ev| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+                let jobs = tauri::Manager::state::<Jobs>(w);
+                if jobs.running.load(Relaxed) > 0 {
+                    api.prevent_close();
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                    let _ = w.emit("close-asked", ());
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![set_title, minimize, close_window, startup, open_archive, plan_extract, free_space, suggest_archive, count_sources, show_window, fit_window, start_job, stop_job])
         .run(tauri::generate_context!())
         .expect("S-Zip could not start its window");
