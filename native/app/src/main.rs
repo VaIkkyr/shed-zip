@@ -14,7 +14,6 @@ use tauri::{AppHandle, Emitter, State};
 struct Jobs {
     next: AtomicU64,
     stops: Mutex<HashMap<u64, Arc<AtomicBool>>>,
-    running: Arc<AtomicU64>,
 }
 
 #[derive(Serialize)]
@@ -280,6 +279,8 @@ struct Sample {
     total_bytes: u64,
     done_files: u64,
     total_files: u64,
+    done_parts: u64,
+    total_parts: u64,
     name: String,
 }
 
@@ -293,6 +294,8 @@ struct JobEvent {
     total_bytes: u64,
     done_files: u64,
     total_files: u64,
+    done_parts: u64,
+    total_parts: u64,
     name: String,
     message: String,
     output: Option<String>,
@@ -310,12 +313,10 @@ fn spawn_job(app: AppHandle, jobs: &Jobs, sample: impl Fn() -> Sample + Send + '
     jobs.stops.lock().unwrap().insert(id, stop.clone());
     let finished = Arc::new(AtomicBool::new(false));
     let (f2, app2) = (finished.clone(), app.clone());
-    let running = jobs.running.clone();
-    running.fetch_add(1, Relaxed);
     std::thread::spawn(move || {
         while !f2.load(Relaxed) {
             let s = sample();
-            let _ = app2.emit("job", JobEvent { id, state: "running", packed: s.packed, done_bytes: s.done_bytes, total_bytes: s.total_bytes, done_files: s.done_files, total_files: s.total_files, name: s.name, message: String::new(), output: None });
+            let _ = app2.emit("job", JobEvent { id, state: "running", packed: s.packed, done_bytes: s.done_bytes, total_bytes: s.total_bytes, done_files: s.done_files, total_files: s.total_files, done_parts: s.done_parts, total_parts: s.total_parts, name: s.name, message: String::new(), output: None });
             std::thread::sleep(Duration::from_millis(160));
         }
     });
@@ -328,8 +329,7 @@ fn spawn_job(app: AppHandle, jobs: &Jobs, sample: impl Fn() -> Sample + Send + '
             Outcome::Stopped(m) => ("stopped", m, None),
             Outcome::Failed(m) => ("failed", m, None),
         };
-        running.fetch_sub(1, Relaxed);
-        let _ = app.emit("job", JobEvent { id, state, packed: 0, done_bytes: 0, total_bytes: 0, done_files: 0, total_files: 0, name: String::new(), message, output });
+        let _ = app.emit("job", JobEvent { id, state, packed: 0, done_bytes: 0, total_bytes: 0, done_files: 0, total_files: 0, done_parts: 0, total_parts: 0, name: String::new(), message, output });
     });
     id
 }
@@ -345,7 +345,7 @@ fn plain_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: Option<PathBuf>
     let total_bytes = o.unpacked();
     let progress = Arc::new(extract::Progress::default());
     let p2 = progress.clone();
-    let sample = move || Sample { packed: 0, done_bytes: p2.bytes.load(Relaxed), total_bytes, done_files: p2.files.load(Relaxed), total_files, name: String::new() };
+    let sample = move || Sample { packed: 0, done_bytes: p2.bytes.load(Relaxed), total_bytes, done_files: p2.files.load(Relaxed), total_files, done_parts: p2.parts.load(Relaxed), total_parts: p2.parts_total.load(Relaxed), ..Default::default() };
     Ok(spawn_job(app, jobs, sample, move |stop| {
         let stopped = |m: String| if stop.load(Relaxed) { Outcome::Stopped(String::new()) } else { Outcome::Failed(m) };
         match out {
@@ -405,7 +405,7 @@ fn run_rar_parts(live: &Mutex<Sample>, stop: &AtomicBool, archive: &Path, out: &
         let (p2, d2) = (progress.clone(), done.clone());
         s.spawn(move || {
             while !d2.load(Relaxed) {
-                *live.lock().unwrap() = Sample { packed: 0, done_bytes: p2.bytes.load(Relaxed), total_bytes: bytes, done_files: p2.files.load(Relaxed), total_files: files, name: String::new() };
+                *live.lock().unwrap() = Sample { packed: 0, done_bytes: p2.bytes.load(Relaxed), total_bytes: bytes, done_files: p2.files.load(Relaxed), total_files: files, done_parts: p2.parts.load(Relaxed), total_parts: p2.parts_total.load(Relaxed), ..Default::default() };
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
         });
@@ -424,7 +424,7 @@ fn run_inplace<R: Problems>(live: &Mutex<Sample>, stop: &AtomicBool, out: &Path,
     {
         let notes = Mutex::new(Vec::<String>::new());
         let on_progress = |s: &inplace::Status| {
-            *live.lock().unwrap() = Sample { packed: 0, done_bytes: s.out_bytes, total_bytes: s.total_out, done_files: s.done as u64, total_files: s.total as u64, name: s.name.to_string() };
+            *live.lock().unwrap() = Sample { packed: 0, done_bytes: s.out_bytes, total_bytes: s.total_out, done_files: s.done as u64, total_files: s.total as u64, name: s.name.to_string(), ..Default::default() };
         };
         let opts: inplace::Options<R> = inplace::Options {
             keep,
@@ -471,7 +471,7 @@ fn pack_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, sources: Vec<PathBuf>
     let total_bytes = items.iter().map(|i| i.size).sum();
     let progress = Arc::new(pack::Progress::default());
     let p2 = progress.clone();
-    let sample = move || Sample { packed: p2.bytes_out.load(Relaxed), done_bytes: p2.bytes_in.load(Relaxed), total_bytes, done_files: p2.files.load(Relaxed), total_files, name: String::new() };
+    let sample = move || Sample { packed: p2.bytes_out.load(Relaxed), done_bytes: p2.bytes_in.load(Relaxed), total_bytes, done_files: p2.files.load(Relaxed), total_files, ..Default::default() };
     let o = pack::Options { method, threads: threads(false), chunk: pack::Options::chunk_from_env(4 << 20) };
     let seven = sevenz::write::is_7z_name(&archive);
     let seven_level = match method {
@@ -575,17 +575,6 @@ fn main() {
         })
         .plugin(tauri_plugin_dialog::init())
         .manage(Jobs::default())
-        .on_window_event(|w, ev| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
-                let jobs = tauri::Manager::state::<Jobs>(w);
-                if jobs.running.load(Relaxed) > 0 {
-                    api.prevent_close();
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                    let _ = w.emit("close-asked", ());
-                }
-            }
-        })
         .invoke_handler(tauri::generate_handler![set_title, minimize, close_window, startup, open_archive, plan_extract, free_space, suggest_archive, count_sources, show_window, fit_window, start_job, stop_job])
         .run(tauri::generate_context!())
         .expect("S-Zip could not start its window");

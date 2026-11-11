@@ -728,6 +728,7 @@ function jobHtml(j) {
         ${cell('Elapsed', 'jElapsed')}${cell('Total size', 'jTotal')}
         ${cell('Remaining', 'jLeft')}${cell('Speed', 'jSpeed')}
         ${cell('Files', 'jFiles')}${cell('Processed', 'jDone')}
+        <div id="jPartsRow" hidden><small>Archives</small><b class="tabular" id="jParts">-</b></div>
         ${pack ? `${cell('Compressed', 'jPacked')}${cell('Ratio', 'jRatio')}` : ''}
       </div>
       <div class="current keepcase" id="jName" title="${esc(j.sub)}">${esc(j.sub)}</div>
@@ -832,6 +833,10 @@ function updateJob() {
   set('jDone', bytes(p.doneBytes));
   set('jSpeed', j.rate > 0 ? `${bytes(j.rate)}/s` : '-');
   set('jFiles', p.totalFiles ? `${count(p.doneFiles)} / ${count(p.totalFiles)}` : '-');
+  if (p.totalParts > 1 && $('#jPartsRow')) {
+    $('#jPartsRow').hidden = false;
+    set('jParts', `${count(Math.min(p.doneParts, p.totalParts))} / ${count(p.totalParts)}`);
+  }
   if (j.req.kind === 'pack') {
     set('jPacked', bytes(p.packed || 0));
     set('jRatio', p.doneBytes > 0 && p.packed ? `${Math.round((p.packed / p.doneBytes) * 100)}%` : '-');
@@ -1002,7 +1007,12 @@ new MutationObserver(() => {
 
 (async () => {
   listen('job', (e) => onJob(e.payload));
-  listen('close-asked', () => askClose());
+  T.window.getCurrentWindow().onCloseRequested((e) => {
+    if (S.job && S.job.state === 'running' && !S.job.closeAfter) {
+      e.preventDefault();
+      askClose();
+    }
+  });
   wireDrops();
   render();
   try {

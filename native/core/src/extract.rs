@@ -31,6 +31,8 @@ pub mod profile {
 pub struct Progress {
     pub files: AtomicU64,
     pub bytes: AtomicU64,
+    pub parts: AtomicU64,
+    pub parts_total: AtomicU64,
 }
 
 impl Progress {

@@ -150,6 +150,9 @@ extern "C" fn callback(msg: u::UINT, user: u::LPARAM, p1: u::LPARAM, p2: u::LPAR
                 c.missing = Some(from_wide(name));
                 -1
             } else {
+                if let Some(p) = c.progress {
+                    p.parts.fetch_add(1, Relaxed);
+                }
                 1
             }
         }
@@ -371,6 +374,8 @@ pub fn extract_to(o: &Opened, out: &Path, progress: &Progress, stop: &AtomicBool
     fs::create_dir_all(out)?;
     let by_name: std::collections::HashMap<&str, usize> = o.entries.iter().enumerate().map(|(i, e)| (e.name.as_str(), i)).collect();
     let mut calls = Calls { missing: None, password: false, pw: wide_pw(o.password.as_deref()), probe: false, seen: false, progress: Some(progress), stop: Some(stop) };
+    progress.parts_total.store(volume_files(&o.first).len() as u64, Relaxed);
+    progress.parts.store(1, Relaxed);
     let (h, _) = open_handle(&o.first, u::RAR_OM_EXTRACT, &mut calls)?;
     let (mut files, mut bytes) = (0u64, 0u64);
     let mut dirs: Vec<(PathBuf, Entry)> = Vec::new();
@@ -605,6 +610,8 @@ pub fn extract_freeing(archive: &Path, out: &Path, pw: Option<&str>, progress: &
     };
     if let Some(start) = first_left {
         let mut calls = Calls { missing: None, password: false, pw: wide_pw(pw), probe: false, seen: false, progress: Some(progress), stop: Some(stop) };
+        progress.parts_total.store(plan.vols.len() as u64, Relaxed);
+        progress.parts.store(start as u64 + 1, Relaxed);
         let (h, _) = open_handle(&plan.vols[start], u::RAR_OM_EXTRACT, &mut calls)?;
         loop {
             let e = match header(&h) {

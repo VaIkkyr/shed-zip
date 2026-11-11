@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "What the S-Zip window may use: Tauri's core (events, window) and native file dialogs.",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:default"]
+  "permissions": ["core:default", "core:window:allow-destroy", "dialog:default"]
 }
