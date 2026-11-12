@@ -240,6 +240,22 @@ impl Out {
         Ok(Out::Part(crate::extract::create_file(part)?, part.to_path_buf()))
     }
 
+    pub fn create_direct(target: &Path, part: &Path) -> io::Result<(Out, bool)> {
+        if std::env::var_os("SHEDZIP_TEST_NO_DIRECT").is_some() {
+            return Ok((Out::create(target, part)?, false));
+        }
+        let made = if guarded(target.parent()) {
+            crate::extract::create_with(target, GUARD_ACCESS, GUARD_FLAGS | DIRECT_FLAGS).map(Out::Guarded)
+        } else {
+            crate::extract::create_with(part, 0x4000_0000, 0x80 | DIRECT_FLAGS).map(|f| Out::Part(f, part.to_path_buf()))
+        };
+        match made {
+            Ok(o) => Ok((o, true)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e),
+            Err(_) => Ok((Out::create(target, part)?, false)),
+        }
+    }
+
     pub fn file(&mut self) -> &mut File {
         match self {
             Out::Guarded(f) | Out::Part(f, _) => f,
@@ -271,6 +287,74 @@ impl Out {
         if let Out::Part(f, part) = self {
             drop(f);
             let _ = fs::remove_file(part);
+        }
+    }
+}
+
+const DIRECT_FLAGS: u32 = 0x2000_0000 | 0x8000_0000;
+pub const DIRECT_MIN: u64 = 64 << 20;
+const DIRECT_CHUNK: usize = 8 << 20;
+const DIRECT_ALIGN: usize = 64 << 10;
+
+pub struct Direct<'a> {
+    f: &'a File,
+    buf: *mut u8,
+    fill: usize,
+    at: u64,
+}
+
+unsafe impl Send for Direct<'_> {}
+
+impl<'a> Direct<'a> {
+    pub fn new(f: &'a File) -> io::Result<Direct<'a>> {
+        let layout = std::alloc::Layout::from_size_align(DIRECT_CHUNK, DIRECT_ALIGN).map_err(io::Error::other)?;
+        let buf = unsafe { std::alloc::alloc(layout) };
+        if buf.is_null() {
+            return Err(io::Error::new(io::ErrorKind::OutOfMemory, "no memory for the write buffer"));
+        }
+        Ok(Direct { f, buf, fill: 0, at: 0 })
+    }
+
+    fn spill(&mut self, len: usize) -> io::Result<()> {
+        let data = unsafe { std::slice::from_raw_parts(self.buf, len) };
+        write_all_at(self.f, data, self.at)
+    }
+
+    pub fn end(mut self) -> io::Result<u64> {
+        let total = self.at + self.fill as u64;
+        if self.fill > 0 {
+            let padded = self.fill.div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN;
+            unsafe { std::ptr::write_bytes(self.buf.add(self.fill), 0, padded - self.fill) };
+            self.spill(padded)?;
+        }
+        self.f.set_len(total)?;
+        self.fill = 0;
+        Ok(total)
+    }
+}
+
+impl Write for Direct<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = data.len().min(DIRECT_CHUNK - self.fill);
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.buf.add(self.fill), n) };
+        self.fill += n;
+        if self.fill == DIRECT_CHUNK {
+            self.spill(DIRECT_CHUNK)?;
+            self.at += DIRECT_CHUNK as u64;
+            self.fill = 0;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Direct<'_> {
+    fn drop(&mut self) {
+        if let Ok(layout) = std::alloc::Layout::from_size_align(DIRECT_CHUNK, DIRECT_ALIGN) {
+            unsafe { std::alloc::dealloc(self.buf, layout) };
         }
     }
 }

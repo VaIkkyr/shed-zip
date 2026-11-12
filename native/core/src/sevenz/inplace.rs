@@ -533,13 +533,15 @@ fn verify_archive(fh: &File, meta: &Meta, h: &Header, version: (u8, u8), phase: 
 }
 
 struct FirstWrite<'a> {
-    inner: &'a mut File,
+    inner: &'a mut dyn Write,
     fired: bool,
+    live: &'a AtomicU64,
 }
 
 impl Write for FirstWrite<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;
+        self.live.fetch_add(n as u64, Relaxed);
         if !self.fired {
             self.fired = true;
             crash_point("mid-write", None);
@@ -571,20 +573,29 @@ fn extract_block(archive: &Path, o: &Opened, out: &Path, k: usize, threads: u32,
         crash_point("entry-start", None);
         let target = file_target(out, o, i)?;
         let part = part_path(&target);
-        let mut out_f = match fsx::Out::create(&target, &part) {
+        let big = o.header.items[i].size >= fsx::DIRECT_MIN;
+        let open = || if big { fsx::Out::create_direct(&target, &part) } else { fsx::Out::create(&target, &part).map(|o| (o, false)) };
+        let (mut out_f, direct) = match open() {
             Ok(f) => f,
             Err(x) if x.kind() == io::ErrorKind::NotFound => {
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fsx::Out::create(&target, &part)?
+                open()?
             }
             Err(x) => return Err(x.into()),
         };
         let written = (|| -> Result<()> {
             let w = out_f.file();
-            {
-                let mut fw = FirstWrite { inner: w, fired: false };
+            if direct {
+                let mut d = fsx::Direct::new(w)?;
+                {
+                    let mut fw = FirstWrite { inner: &mut d, fired: false, live };
+                    copy_all(r, &mut fw)?;
+                }
+                d.end()?;
+            } else {
+                let mut fw = FirstWrite { inner: w, fired: false, live };
                 copy_all(r, &mut fw)?;
             }
             set_times(w, &o.header.items[i])?;
@@ -598,7 +609,6 @@ fn extract_block(archive: &Path, o: &Opened, out: &Path, k: usize, threads: u32,
         crash_point("written", None);
         out_f.finish(&target)?;
         crash_point("kept", None);
-        live.fetch_add(o.header.items[i].size, Relaxed);
         live_n.fetch_add(1, Relaxed);
         done.push(target);
         Ok(())
@@ -746,6 +756,7 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, opt: &Options<Plan>
     let mut out_bytes: u64 = o.folder_items[next..].iter().flatten().map(|i| h.items[*i].size).sum();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(opt.threads.max(1)).build().map_err(|e| err(e.to_string()))?;
     let stop = opt.stop;
+    (opt.on_progress)(&Status { done: done_count(cut_at), total, out_bytes, total_out, archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0), free: fsx::volume(out).free, name: "" });
     while next > 0 {
         if stop.load(Relaxed) {
             return Err(Fail::Stopped { msg: String::new(), done: done_count(cut_at), total });
@@ -832,19 +843,23 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, opt: &Options<Plan>
         let side = batch.len().min(threads.max(1));
         let live = AtomicU64::new(0);
         let live_n = AtomicUsize::new(0);
-        let finished = AtomicBool::new(false);
         let results: Vec<Res> = std::thread::scope(|s| {
-            let work = s.spawn(|| {
-                let r = pool.install(|| batch.par_iter().map(|&k| if stop.load(Relaxed) { Res::Skipped } else { extract_block(archive, &o, out, k, block_threads(&o, k, side, threads), stop, &live, &live_n) }).collect());
-                finished.store(true, Relaxed);
-                r
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<Res>>();
+            let (pool, batch, o, live, live_n) = (&pool, &batch, &o, &live, &live_n);
+            s.spawn(move || {
+                let r: Vec<Res> = pool.install(|| batch.par_iter().map(|&k| if stop.load(Relaxed) { Res::Skipped } else { extract_block(archive, o, out, k, block_threads(o, k, side, threads), stop, live, live_n) }).collect());
+                let _ = tx.send(r);
             });
             let first = batch.last().and_then(|k| o.folder_items[*k].first()).map(|i| h.items[*i].name.as_str()).unwrap_or("");
-            while !finished.load(Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                (opt.on_progress)(&Status { done: (done_count(cut_at) + live_n.load(Relaxed)).min(total), total, out_bytes: out_bytes + live.load(Relaxed), total_out, archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0), free: fsx::volume(out).free, name: first });
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok(r) => break r,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        (opt.on_progress)(&Status { done: (done_count(cut_at) + live_n.load(Relaxed)).min(total), total, out_bytes: out_bytes + live.load(Relaxed), total_out, archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0), free: fsx::volume(out).free, name: first })
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Vec::new(),
+                }
             }
-            work.join().unwrap_or_default()
         });
         let good = results.iter().take_while(|r| matches!(r, Res::Ok)).count();
         for (j, &k) in batch.iter().enumerate().skip(good) {

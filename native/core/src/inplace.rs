@@ -224,6 +224,7 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options, resume
     let mark_path = jp.dir.join(stream::MARK_FILE);
     let can_free = stream::volume_can_free(archive);
     let mut sparse = can_free && stream::make_sparse(&fh).is_ok();
+    (o.on_progress)(&Status { done: done_count(cut_at), total, out_bytes, total_out, archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0), free: fsx::volume(out).free, name: "" });
     let mut i = 0;
     while i < todo.len() {
         if stop.load(Relaxed) {
@@ -308,30 +309,58 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options, resume
             observe_archive(archive);
         }
         let slowest = std::sync::atomic::AtomicU64::new(0);
-        let results: Vec<Res> = prof::time(prof::BATCH, || pool.install(|| {
-            batch
-                .par_iter()
-                .map_init(
-                    || (File::open(archive), Scratch::default()),
-                    |(f, s), e| {
-                        if stop.load(Relaxed) {
-                            return Res::Skipped;
-                        }
-                        let f = match f.as_ref() {
-                            Ok(f) => f,
-                            Err(x) => return Res::Err(err(format!("cannot read the archive ({x})"))),
-                        };
-                        let t0 = std::time::Instant::now();
-                        let r = match extract_one(f, s, e, out) {
-                            Ok(()) => Res::Ok,
-                            Err(x) => Res::Err(x),
-                        };
-                        slowest.fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
-                        r
-                    },
-                )
-                .collect()
-        }));
+        let live = std::sync::atomic::AtomicU64::new(0);
+        let live_n = std::sync::atomic::AtomicUsize::new(0);
+        let first = batch.first().map(|e| e.name.as_str()).unwrap_or("");
+        let results: Vec<Res> = std::thread::scope(|sc| {
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<Res>>();
+            let (pool, batch, slowest, live, live_n) = (&pool, &batch, &slowest, &live, &live_n);
+            sc.spawn(move || {
+                let r = prof::time(prof::BATCH, || pool.install(|| {
+                    batch
+                        .par_iter()
+                        .map_init(
+                            || (File::open(archive), Scratch::default()),
+                            |(f, s), e| {
+                                if stop.load(Relaxed) {
+                                    return Res::Skipped;
+                                }
+                                let f = match f.as_ref() {
+                                    Ok(f) => f,
+                                    Err(x) => return Res::Err(err(format!("cannot read the archive ({x})"))),
+                                };
+                                let t0 = std::time::Instant::now();
+                                let r = match extract_one(f, s, e, out, live) {
+                                    Ok(()) => {
+                                        live_n.fetch_add(1, Relaxed);
+                                        Res::Ok
+                                    }
+                                    Err(x) => Res::Err(x),
+                                };
+                                slowest.fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
+                                r
+                            },
+                        )
+                        .collect()
+                }));
+                let _ = tx.send(r);
+            });
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok(r) => break r,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (o.on_progress)(&Status {
+                        done: (done_count(cut_at) + live_n.load(Relaxed)).min(total),
+                        total,
+                        out_bytes: out_bytes + live.load(Relaxed),
+                        total_out,
+                        archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0),
+                        free: fsx::volume(out).free,
+                        name: first,
+                    }),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Vec::new(),
+                }
+            }
+        });
         prof::add(prof::SLOWEST, std::time::Duration::from_nanos(slowest.load(Relaxed)));
         let good = results.iter().take_while(|r| matches!(r, Res::Ok)).count();
         for (k, e) in batch.iter().enumerate().skip(good) {
@@ -410,13 +439,15 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options, resume
 }
 
 struct FirstWrite<'a> {
-    inner: &'a mut File,
+    inner: &'a mut dyn Write,
     fired: bool,
+    live: &'a std::sync::atomic::AtomicU64,
 }
 
 impl Write for FirstWrite<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;
+        self.live.fetch_add(n as u64, Relaxed);
         if !self.fired {
             self.fired = true;
             crash_point("mid-write", None);
@@ -446,7 +477,7 @@ pub fn part_path(target: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn extract_one(f: &File, s: &mut Scratch, e: &Entry, out: &Path) -> Result<(), Error> {
+fn extract_one(f: &File, s: &mut Scratch, e: &Entry, out: &Path, live: &std::sync::atomic::AtomicU64) -> Result<(), Error> {
     let ds = local_data_start(f, e).map_err(|x| err(format!("\"{}\": {}", e.name, x)))?;
     crash_point("entry-start", None);
     let target = target_path(out, e)?;
@@ -457,22 +488,34 @@ fn extract_one(f: &File, s: &mut Scratch, e: &Entry, out: &Path) -> Result<(), E
     let part = part_path(&target);
     let mut entry = e.clone();
     entry.data_start = ds;
-    let mut out_f = match prof::time(prof::CREATE, || fsx::Out::create(&target, &part)) {
+    let frames = crate::decode::splits_into_frames(f, &entry);
+    let big = !frames && e.size >= fsx::DIRECT_MIN;
+    let open = || if big { fsx::Out::create_direct(&target, &part) } else { fsx::Out::create(&target, &part).map(|o| (o, false)) };
+    let (mut out_f, direct) = match prof::time(prof::CREATE, open) {
         Ok(o) => o,
         Err(x) if x.kind() == io::ErrorKind::NotFound => {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            prof::time(prof::CREATE, || fsx::Out::create(&target, &part))?
+            prof::time(prof::CREATE, open)?
         }
         Err(x) => return Err(x.into()),
     };
     let written = (|| -> Result<(), Error> {
         let w = out_f.file();
-        if crate::decode::splits_into_frames(f, &entry) {
-            prof::time(prof::DECODE, || crate::decode::decode_frames_to(f, &entry, w, &|| crash_point("frames-written", None)))?;
+        if frames {
+            prof::time(prof::DECODE, || crate::decode::decode_frames_to(f, &entry, w, &|| crash_point("frames-written", None), &|n| {
+                live.fetch_add(n, Relaxed);
+            }))?;
+        } else if direct {
+            let mut d = fsx::Direct::new(w)?;
+            {
+                let mut fw = FirstWrite { inner: &mut d, fired: false, live };
+                prof::time(prof::DECODE, || decode_to(f, &entry, &mut fw, s))?;
+            }
+            prof::time(prof::DECODE, || d.end())?;
         } else {
-            let mut fw = FirstWrite { inner: w, fired: false };
+            let mut fw = FirstWrite { inner: w, fired: false, live };
             prof::time(prof::DECODE, || decode_to(f, &entry, &mut fw, s))?;
         }
         if let Some(t) = system_time(e.mtime) {

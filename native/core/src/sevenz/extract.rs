@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, FileTimes};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Mutex};
 
 const WHOLE: u64 = 256 << 20;
@@ -67,7 +67,7 @@ impl Drop for Timed {
     }
 }
 
-pub fn copy_big(r: &mut dyn Read, w: &mut File) -> io::Result<u64> {
+pub fn copy_big(r: &mut dyn Read, w: &mut File, seen: &AtomicU64) -> io::Result<u64> {
     let mut buf = vec![0u8; 4 << 20];
     let mut n = 0u64;
     loop {
@@ -78,7 +78,21 @@ pub fn copy_big(r: &mut dyn Read, w: &mut File) -> io::Result<u64> {
             Err(e) => return Err(e),
         };
         w.write_all(&buf[..got])?;
+        seen.fetch_add(got as u64, Relaxed);
         n += got as u64;
+    }
+}
+
+struct Seen<'a, R: Read> {
+    inner: R,
+    n: &'a AtomicU64,
+}
+
+impl<R: Read> Read for Seen<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let k = self.inner.read(buf)?;
+        self.n.fetch_add(k as u64, Relaxed);
+        Ok(k)
     }
 }
 
@@ -185,9 +199,8 @@ fn readable(o: &Opened) -> Vec<usize> {
     v
 }
 
-fn done(progress: &Progress, bytes: u64) {
+fn done(progress: &Progress) {
     progress.files.fetch_add(1, Relaxed);
-    progress.bytes.fetch_add(bytes, Relaxed);
 }
 
 pub fn test(archive: &Path, o: &Opened, threads: usize, progress: &Progress, stop: &AtomicBool) -> Result<TestReport> {
@@ -204,9 +217,9 @@ pub fn test(archive: &Path, o: &Opened, threads: usize, progress: &Progress, sto
                 };
                 let t = block_threads(o, k, side, threads);
                 each_file(o, archive, &*file, k, t, stop, |idx, r| {
-                    let n = io::copy(r, &mut io::sink()).map_err(|e| err(format!("damaged ({e})")))?;
+                    io::copy(&mut Seen { inner: r, n: &progress.bytes }, &mut io::sink()).map_err(|e| err(format!("damaged ({e})")))?;
                     let _ = idx;
-                    done(progress, n);
+                    done(progress);
                     Ok(())
                 })
                 .err()
@@ -276,7 +289,7 @@ pub fn extract_to(archive: &Path, o: &Opened, out: &Path, threads: usize, progre
         if !it.is_dir && !it.has_stream {
             let t = target(out, &o.parts[k]);
             match create_file(&t).and_then(|w| set_times(&w, it)) {
-                Ok(()) => done(progress, 0),
+                Ok(()) => done(progress),
                 Err(x) => fail(&it.name, x.to_string()),
             }
         }
@@ -310,7 +323,7 @@ pub fn extract_to(archive: &Path, o: &Opened, out: &Path, threads: usize, progre
                 let wrote = write_whole(k, &data);
                 drop(tw);
                 match wrote {
-                    Ok(()) => done(progress, n),
+                    Ok(()) => done(progress),
                     Err(x) => fail(&items[k].name, x.to_string()),
                 }
                 drop(data);
@@ -331,7 +344,7 @@ pub fn extract_to(archive: &Path, o: &Opened, out: &Path, threads: usize, progre
                         budget.take(it.size);
                         let mut v = Vec::with_capacity(it.size as usize);
                         let tr = Timer(&prof::READ);
-                        let got = r.read_to_end(&mut v);
+                        let got = Seen { inner: r, n: &progress.bytes }.read_to_end(&mut v);
                         drop(tr);
                         if let Err(e) = got {
                             budget.release(it.size);
@@ -344,13 +357,13 @@ pub fn extract_to(archive: &Path, o: &Opened, out: &Path, threads: usize, progre
                     let _tb = Timer(&prof::BIG);
                     let w = (|| -> io::Result<u64> {
                         let mut w = create_file(&path)?;
-                        let n = copy_big(r, &mut w)?;
+                        let n = copy_big(r, &mut w, &progress.bytes)?;
                         set_times(&w, it)?;
                         Ok(n)
                     })();
                     match w {
-                        Ok(n) => {
-                            done(progress, n);
+                        Ok(_) => {
+                            done(progress);
                             Ok(())
                         }
                         Err(x) => {

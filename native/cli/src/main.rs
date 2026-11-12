@@ -305,6 +305,7 @@ fn extract_with<R: PlanView>(args: &Args, out: &Path, kind: &str, start: impl Fn
         szip_core::prof::ON.store(true, Ordering::Relaxed);
     }
     let s2 = status.clone();
+    let log = std::env::var_os("SHEDZIP_TEST_PROGRESS_LOG").map(PathBuf::from);
     let opts: Options<R> = Options {
         keep: args.keep.clone(),
         threads: args.threads,
@@ -321,6 +322,11 @@ fn extract_with<R: PlanView>(args: &Args, out: &Path, kind: &str, start: impl Fn
             );
         },
         on_progress: &move |p: &Status| {
+            if let Some(l) = &log {
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(l) {
+                    let _ = writeln!(f, "{} {} {} {}", started.elapsed().as_millis(), p.out_bytes, p.done, p.total_out);
+                }
+            }
             let pct = if p.total_out > 0 { p.out_bytes * 100 / p.total_out } else { 100 };
             s2.update(&format!(
                 "{}/{}  {pct}%  out {}  archive {}  free {}  {}",

@@ -6,6 +6,7 @@ use crate::{err, Result};
 use rayon::prelude::*;
 use std::collections::BTreeSet;
 use std::fs::{self, File, FileTimes};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -35,10 +36,20 @@ pub struct Progress {
     pub parts_total: AtomicU64,
 }
 
-impl Progress {
-    fn add(&self, e: &Entry) {
-        self.files.fetch_add(1, Relaxed);
-        self.bytes.fetch_add(e.size, Relaxed);
+pub struct Counted<'a, W: Write> {
+    pub inner: W,
+    pub n: &'a AtomicU64,
+}
+
+impl<W: Write> Write for Counted<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let k = self.inner.write(buf)?;
+        self.n.fetch_add(k as u64, Relaxed);
+        Ok(k)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -101,9 +112,9 @@ pub fn test(archive: &Path, o: &Opened, threads: usize, progress: &Progress, sto
                         Ok(f) => f,
                         Err(x) => return Some(format!("{}: cannot read the archive ({x})", e.name)),
                     };
-                    match decode_to(file, e, &mut std::io::sink(), buf) {
+                    match decode_to(file, e, &mut Counted { inner: std::io::sink(), n: &progress.bytes }, buf) {
                         Ok(()) => {
-                            progress.add(e);
+                            progress.files.fetch_add(1, Relaxed);
                             None
                         }
                         Err(x) => Some(format!("{}: damaged ({})", e.name, x.0)),
@@ -239,7 +250,7 @@ pub fn extract_to(archive: &Path, o: &Opened, out: &Path, threads: usize, progre
                         let t0 = std::time::Instant::now();
                         let mut w = create_file(&target)?;
                         let t1 = std::time::Instant::now();
-                        decode_to(file, e, &mut w, buf)?;
+                        decode_to(file, e, &mut Counted { inner: &mut w, n: &progress.bytes }, buf)?;
                         let t2 = std::time::Instant::now();
                         if let Some(t) = system_time(e.mtime) {
                             w.set_times(FileTimes::new().set_modified(t))?;
@@ -254,7 +265,7 @@ pub fn extract_to(archive: &Path, o: &Opened, out: &Path, threads: usize, progre
                     })();
                     match result {
                         Ok(()) => {
-                            progress.add(e);
+                            progress.files.fetch_add(1, Relaxed);
                             None
                         }
                         Err(x) => {

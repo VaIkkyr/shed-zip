@@ -273,7 +273,7 @@ pub fn splits_into_frames(file: &File, e: &Entry) -> bool {
     content_size(&head).is_some_and(|n| n < e.size && n <= SPLIT_FRAME_MAX)
 }
 
-pub fn decode_frames_to(file: &File, e: &Entry, out: &File, first_write: &dyn Fn()) -> Result<()> {
+pub fn decode_frames_to(file: &File, e: &Entry, out: &File, first_write: &dyn Fn(), on_bytes: &(dyn Fn(u64) + Sync)) -> Result<()> {
     use rayon::prelude::*;
     let mut buf = vec![0u8; SPLIT_WINDOW];
     let mut pos = 0u64;
@@ -323,6 +323,7 @@ pub fn decode_frames_to(file: &File, e: &Entry, out: &File, first_write: &dyn Fn
                         return Err(damaged(e, "a zstd frame came out a different size than it states"));
                     }
                     crate::fsx::write_all_at(out, &scratch[..got], piece.out_at)?;
+                    on_bytes(got as u64);
                     let mut h = crc32fast::Hasher::new();
                     h.update(&scratch[..got]);
                     Ok(h)
