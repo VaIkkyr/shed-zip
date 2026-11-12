@@ -73,6 +73,7 @@ fn refused(msg: &str, report: Report) -> Fail {
 }
 
 pub fn extract(archive: &Path, out: &Path, o: &Options) -> Result<Done, Fail> {
+    let _awake = crate::fsx::Awake::new();
     let archive = std::path::absolute(archive)?;
     let out = std::path::absolute(out)?;
     let jp = journal::paths(&out);

@@ -397,6 +397,7 @@ fn refused(msg: &str, report: Plan) -> Fail<Plan> {
 }
 
 pub fn extract(archive: &Path, out: &Path, o: &Options<Plan>) -> std::result::Result<Done, Fail<Plan>> {
+    let _awake = crate::fsx::Awake::new();
     not_split(archive)?;
     let archive = std::path::absolute(archive)?;
     let out = std::path::absolute(out)?;

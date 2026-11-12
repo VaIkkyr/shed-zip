@@ -129,3 +129,24 @@ pub fn allocated(path: &Path) -> io::Result<u64> {
     }
     Ok(info.AllocationSize as u64)
 }
+
+pub struct Awake;
+
+impl Awake {
+    pub fn new() -> Self {
+        use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        }
+        Awake
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS};
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}

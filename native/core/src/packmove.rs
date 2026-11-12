@@ -197,6 +197,7 @@ fn verify(archive: &Path, records: &[Vec<u8>], pool: &rayon::ThreadPool) -> Resu
 }
 
 pub fn pack_move(archive: &Path, sources: &[PathBuf], o: &Options, stop: &AtomicBool, progress: &Progress, confirm: &dyn Fn(&MovePlan) -> bool) -> Result<(Report, Vec<String>)> {
+    let _awake = crate::fsx::Awake::new();
     let archive = std::path::absolute(archive)?;
     let j = journal(&archive);
     let abs: Vec<String> = sources.iter().map(|s| std::path::absolute(s).map(|p| p.to_string_lossy().into_owned())).collect::<std::io::Result<_>>()?;

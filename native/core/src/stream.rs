@@ -23,6 +23,10 @@ pub fn chunk() -> u64 {
     std::env::var("SHEDZIP_TEST_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n: &u64| n > 0).unwrap_or(1 << 30)
 }
 
+fn release_below(margin: u64) -> u64 {
+    std::env::var("SHEDZIP_TEST_RELEASE_BELOW").ok().and_then(|v| v.parse().ok()).unwrap_or(margin + 2 * chunk())
+}
+
 pub fn streamable(e: &Entry) -> bool {
     !e.is_dir && matches!(e.method, STORED | ZSTD)
 }
@@ -203,6 +207,9 @@ impl Run<'_, '_> {
 
     fn boundary(&mut self, read: u64, mid: bool) -> Result<(), Error> {
         if read < self.mark.read + self.chunk {
+            return Ok(());
+        }
+        if mid && !self.mark.mid && (self.b.free)() >= release_below(self.b.margin) {
             return Ok(());
         }
         self.out.sync_all()?;

@@ -552,6 +552,7 @@ pub fn volume_files(first: &Path) -> Vec<PathBuf> {
     v
 }
 pub fn extract_freeing(archive: &Path, out: &Path, pw: Option<&str>, progress: &Progress, stop: &AtomicBool, deleted: &dyn Fn(&Path)) -> Result<FreeReport> {
+    let _awake = crate::fsx::Awake::new();
     let resumed = has_run(out);
     if !resumed {
         let o = open_pw(archive, pw)?;
