@@ -1,47 +1,129 @@
 <h1>S-Zip <a href="https://www.buymeacoffee.com/Vaikyr"><img src=".github/coffee.svg" align="right" height="36" alt="Buy me a coffee"></a></h1>
 
-Extract an archive even when your drive is nearly full. S-Zip deletes the
-archive as the files come out, so a 100 GB archive does not need another
-100 GB of free space.
+**Unzip a 100 GB game on a drive with 20 GB free.**
 
-A real run: a 103.5 GB game archive came out in about 15 minutes on a drive
-with only 21 GB free, and every file matched its checksum.
+Normally, to unzip something you need room for the archive *and* everything
+inside it at the same time. A 100 GB download can need another 100 GB or more
+before you can use it.
 
-- Extract and free space as it goes, or extract and keep the archive
-- Works even when one file is bigger than all the free space left (zip and most 7z archives)
-- Pick files to keep in the archive
-- Compress files and folders, also while deleting them as they go in
-- Opens .szip, .zip, .7z and .rar
-- Every file is checked before the archive gives up its space
-- Nothing is lost if it stops halfway, even after a crash: run it again and it carries on where it left off
+S-Zip deletes the archive bit by bit as the files come out, giving its space
+back to the drive as it goes. So you only need room for the little bit the
+files grow once unpacked, plus some spare.
 
-## Speed
+> A real run: a 103.5 GB game archive, on a drive with only 21 GB free.
+> Done in about 15 minutes, every file checked and correct.
 
-Extracting while the archive shrinks, on a Ryzen 5 5500 with an NVMe drive:
+## Why you'll like it
 
-| Archive | Time |
+- **It fits when your drive is almost full.** Before it starts, S-Zip tells you
+  how much space you have, how much it needs at most, and how much you will
+  have when it is done. No guessing.
+- **You can't lose your files.** Close it, crash, lose power: run it again and
+  it carries on exactly where it stopped. The archive always holds whatever has
+  not come out yet.
+- **Every file is checked.** A file's space is only given back once that file
+  is out and verified.
+- **Keep what you want.** Tick any files or folders to leave them in the
+  archive. Everything else comes out and the archive shrinks to just those.
+- **Even one huge file works.** If a single file is bigger than all your free
+  space, S-Zip frees the archive while that file is still being written
+  (zip and most 7z archives).
+- **Packing works the same way.** Compress a folder into an archive while the
+  originals are deleted as they go in, so you can pack up a full drive too.
+- **It is quick.** Every core of your processor works at once.
+- **It opens what you have.** .zip, .7z, .rar and S-Zip's own .szip, including
+  multi-part RAR sets, split 7z files and password protected RAR.
+
+## How fast
+
+Extracting while the archive shrinks, on a regular desktop (Ryzen 5 5500, NVMe
+SSD):
+
+| What was extracted | Time |
 |---|---|
-| 20,000 small files, 400 MB, zip | 5.5 s |
-| The same 20,000 files, 7z | 19.5 s |
-| 6 big files, 480 MB, zip | 1 s |
+| 20,000 small files, 400 MB, zip | 5.5 seconds |
+| The same 20,000 files, 7z | 19.5 seconds |
+| 6 large files, 480 MB, zip | 1 second |
 
-Small files got a lot faster in the latest version: the zip went from 22.9 s
-to 5.5 s, the 7z from 45.3 s to 19.5 s.
+The latest version handles small files about 4 times faster than the one
+before it (22.9 s down to 5.5 s for that zip).
 
-Compared with the most used archive tool, on a normal extract and compress:
+For a normal extract or compress, against the most used archive tool:
 
 | Test | Other tool | S-Zip |
 |---|---|---|
-| Compress big files (3 GB game, 320 files) | 60 s | 45 s |
-| Extract big files (3 GB game, 320 files) | 49 s | 27 s |
-| Compress small files (3 GB, 49,000 files) | 43 s | 39 s |
+| Compress a 3 GB game (320 files) | 60 s | 45 s |
+| Extract a 3 GB game (320 files) | 49 s | 27 s |
+| Compress 3 GB of small files (49,000 files) | 43 s | 39 s |
 
-How:
+## Install
 
-- Every core works, on compressing and on extracting
-- Big files are split into pieces that are compressed and extracted at the same time
-- Data that will not shrink, like video and game files, is stored as it is instead of being compressed for nothing
-- Each core reads its own part of the archive, so no core waits for another
-- Files are written straight to their own names, with no rename step per file
-- The archive is cut in a few big steps, not once per file
-- A big file hands its space back to the drive while it is still being written
+1. Download `S-Zip-Setup-<version>.exe` from
+   [Releases](https://github.com/VaIkkyr/shed-zip/releases).
+2. Run it. It installs just for you, with no admin rights needed.
+
+Works on 64-bit Windows 10 and 11. Nothing else to install.
+
+## Use
+
+**From the right-click menu**
+
+Right-click an archive and open the **S-Zip** menu:
+
+- **Extract to "name\", freeing space**: unzips and deletes the archive as it
+  goes. This is the one for a nearly full drive. It first asks if you want to
+  keep any files in the archive; press **Skip** to take everything out.
+- **Extract to "name\"**: a normal unzip. The archive stays.
+- **Check free space**: see what it needs before you start.
+- **Test archive**: check every file without unpacking anything.
+
+Right-click files or folders to compress them:
+
+- **Add to "name.szip"**: makes an archive and keeps the originals.
+- **Compress to "name.zip", freeing space**: deletes each file once it is
+  safely in the archive.
+
+On Windows 11 the S-Zip menu is under **Show more options**.
+
+**From the app**
+
+Open S-Zip from the Start menu and drop an archive on the window (or click
+**Open archive**). Tick anything you want to keep in the archive, press
+**Extract**, choose **Extract and free space as it goes**, then press
+**Extract and delete the archive**. To make an archive, drop files on the
+window or click **New archive**.
+
+**If it stops**
+
+Run the same extraction again, into the same folder. S-Zip sees where it was
+and carries on.
+
+## Good to know
+
+- The space you need is what the files grow by once unpacked. For games and
+  videos that is usually small, for text and documents it can be a lot more.
+  S-Zip shows the exact number before it starts.
+- A single RAR file can only be extracted normally: RAR's license does not
+  allow other programs to change RAR files. Multi-part RAR sets do free space,
+  one part at a time.
+- Password protected zip and 7z archives are not supported yet.
+- `.szip` archives open in any tool that reads 7z.
+
+## Command line
+
+`szip.exe` is in `%LOCALAPPDATA%\Programs\S-Zip`.
+
+```
+szip plan    game.zip              what it needs, changes nothing
+szip extract game.zip              extract and delete the archive as it goes
+szip extract game.zip --keep saves keep the saves folder in the archive
+szip x       game.zip              normal extract, the archive stays
+szip a       backup.szip Photos    make an archive
+szip a       backup.zip Photos --move   and delete the originals as they go in
+```
+
+Stop any time with Ctrl+C and run the same command again to carry on.
+
+## Uninstall
+
+Settings > Apps > Installed apps > S-Zip > Uninstall.
