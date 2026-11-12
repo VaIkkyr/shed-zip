@@ -44,6 +44,7 @@ pub struct Done {
     pub total: usize,
     pub out_bytes: u64,
     pub kept: usize,
+    pub lost: Vec<String>,
 }
 
 pub struct Status<'a> {
@@ -64,6 +65,7 @@ pub struct Options<'a, R = Report> {
     pub on_resume: &'a dyn Fn(usize, usize),
     pub on_missing: &'a dyn Fn(&[String]),
     pub on_progress: &'a dyn Fn(&Status),
+    pub solid_ok: bool,
 }
 
 fn refused(msg: &str, report: Report) -> Fail {
@@ -104,7 +106,7 @@ pub fn extract(archive: &Path, out: &Path, o: &Options) -> Result<Done, Fail> {
             if !report.problems.is_empty() {
                 return Err(refused("the archive cannot be extracted safely", report));
             }
-            if !report.fits {
+            if !report.fits && !(o.solid_ok && report.fits_solid) {
                 return Err(refused("there is not enough free space", report));
             }
             if report.index.entries.is_empty() {
@@ -156,12 +158,12 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options) -> Res
         swap_in_keep(archive, &kp)?;
         drop(progress);
         fs::remove_dir_all(&jp.dir)?;
-        return Ok(Done { total, out_bytes: total_out, kept: keep.len() });
+        return Ok(Done { total, out_bytes: total_out, kept: keep.len(), lost: Vec::new() });
     }
     if !archive.exists() {
         if phase == Phase::Sealed && done_count(cut_at) == total && keep.is_empty() {
             finish(archive, jp, progress)?;
-            return Ok(Done { total, out_bytes: total_out, kept: 0 });
+            return Ok(Done { total, out_bytes: total_out, kept: 0, lost: Vec::new() });
         }
         return Err(err("the archive is missing, but the journal says some of its files are still in it").into());
     }
@@ -198,6 +200,7 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options) -> Res
     let mark_path = jp.dir.join(stream::MARK_FILE);
     let can_free = stream::volume_can_free(archive);
     let mut sparse = false;
+    let mut lost: Vec<String> = Vec::new();
     let mut i = 0;
     while i < todo.len() {
         if stop.load(Relaxed) {
@@ -224,12 +227,16 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options) -> Res
             let on_bytes = |n: u64| {
                 (o.on_progress)(&Status { done: done_now, total, out_bytes: base + n, total_out, archive_len: 0, free: 0, name: &e0.name });
             };
-            let big = stream::Big { archive: &fh, entry: e0, target: &target, part: &part, mark_path: &mark_path, stop, free: &free_now, margin: entry_margin(), on_bytes: &on_bytes };
-            if let Err(x) = stream::extract_big(&big) {
+            let big = stream::Big { archive: &fh, entry: e0, target: &target, part: &part, mark_path: &mark_path, stop, free: &free_now, margin: entry_margin(), on_bytes: &on_bytes, solid_ok: o.solid_ok };
+            match stream::extract_big(&big) {
+                Ok(true) => lost.push(e0.name.clone()),
+                Ok(false) => {}
+                Err(x) => {
                 if stop.load(Relaxed) {
                     return Err(Fail::Stopped { msg: String::new(), done: done_count(cut_at), total });
                 }
                 return Err(Fail::Failed { msg: x.0, done: Some((done_count(cut_at), total)), interrupted: false });
+                }
             }
             out_bytes += e0.size;
             let x = if entries.iter().any(|e| e.lho < e0.lho) { e0.lho } else { 0 };
@@ -365,10 +372,10 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options) -> Res
         swap_in_keep(archive, &kp)?;
         drop(progress);
         fs::remove_dir_all(&jp.dir)?;
-        return Ok(Done { total, out_bytes, kept: raws.len() });
+        return Ok(Done { total, out_bytes, kept: raws.len(), lost: lost.clone() });
     }
     finish(archive, jp, progress)?;
-    Ok(Done { total, out_bytes, kept: 0 })
+    Ok(Done { total, out_bytes, kept: 0, lost })
 }
 
 struct FirstWrite<'a> {

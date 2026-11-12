@@ -315,3 +315,4 @@ body.home-view .drop { flex: 1; display: flex; flex-direction: column; justify-c
 .pwwrong { margin: 0; color: var(--danger); font-weight: 600; }
 .closeask{flex-basis:100%;text-align:center;margin-bottom:8px}
 footer:has(.closeask){flex-wrap:wrap}
+.riskbox .body p{margin:6px 0;text-align:center}.riskbox ul{margin:6px 0;padding:0;list-style:none;text-align:center;font-family:var(--mono, monospace);font-size:12px}

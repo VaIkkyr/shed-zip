@@ -415,6 +415,31 @@ function askPassword(name, wrong) {
   });
 }
 
+function askRisk(p) {
+  return new Promise((resolve) => {
+    const names = (p.solid || []).map((n) => `<li class="keepcase">${esc(n)}</li>`).join('');
+    const html = `<div class="pwbox riskbox">
+        <header><h2>Only fits at a risk</h2></header>
+        <div class="body"><p>Freeing space as it goes needs ${bytes(p.needSolid)}, but only if these files are freed while they are written:</p><ul>${names}</ul><p>Each is one solid block. If the PC crashes or loses power while one is written, that file is lost and must come from the original download. Every other file stays safe.</p></div>
+        <footer class="center"><button class="btn" id="rkNo">Cancel</button><button class="btn danger" id="rkOk">Extract anyway</button></footer>
+      </div>`;
+    if (S.fromMenu) {
+      overlay('');
+      $('#view').innerHTML = `<div class="jobpage">${html}</div>`;
+    } else {
+      overlay(`<div class="dialog small" role="dialog">${html}</div>`);
+    }
+    const done = (v) => {
+      if (!S.fromMenu) overlay('');
+      resolve(v);
+    };
+    $('#rkOk').onclick = () => done(true);
+    $('#rkNo').onclick = () => done(false);
+    invoke('show_window');
+    $('#rkNo').focus();
+  });
+}
+
 async function loadArchive(path) {
   if (S.pwFor !== path) {
     S.pw = null;
@@ -553,13 +578,17 @@ async function runFromMenu(st) {
   if (r === 'plan') { $('#view').innerHTML = ''; return openExtract(); }
   if (a.inPlace === false) return startJob({ kind: 'extract', archive: a.path, out: a.defaultOut }, `Extracting ${a.name}`, a.defaultOut);
   const go = async (keep) => {
+    let risk = false;
     try {
       const p = await invoke('plan_extract', { archive: a.path, out: a.defaultOut, keep, password: S.pw || null });
-      if (!p.ready) return menuFail('Cannot start', p.problems.length ? p.problems.slice(0, 8).join('\n') : `Needs ${bytes(p.need)} free, ${bytes(p.free)} is free.`);
+      if (!p.ready && p.fitsSolid) {
+        if (!(await askRisk(p))) return invoke('close_window');
+        risk = true;
+      } else if (!p.ready) return menuFail('Cannot start', p.problems.length ? p.problems.slice(0, 8).join('\n') : `Needs ${bytes(p.need)} free, ${bytes(p.free)} is free.`);
     } catch (e) {
       return menuFail('Cannot start', String(e));
     }
-    startJob({ kind: 'inplace', archive: a.path, out: a.defaultOut, keep }, `Extracting ${a.name}`, a.defaultOut);
+    startJob({ kind: 'inplace', archive: a.path, out: a.defaultOut, keep, riskSolid: risk }, `Extracting ${a.name}`, a.defaultOut);
   };
   if (a.format === 'RAR') return go([]);
   askKeep(go, null, true);
@@ -598,7 +627,7 @@ function openExtract(mode = null) {
   const a = S.arc;
   const D = { out: a.defaultOut, mode, plan: null, error: null, busy: true, seq: 0 };
   const plainOk = () => D.plan && D.plan.problems.length === 0 && !D.plan.running && D.plan.free >= a.unpacked + MARGIN;
-  const freeOk = () => D.plan && D.plan.ready;
+  const freeOk = () => D.plan && (D.plan.ready || D.plan.fitsSolid);
 
   async function refresh() {
     const seq = ++D.seq;
@@ -642,7 +671,7 @@ function openExtract(mode = null) {
           <label class="mode ${freeMode ? 'on' : ''} ${a.inPlace === false ? 'off' : ''}">
             <input type="radio" name="xMode" value="inplace" ${freeMode ? 'checked' : ''} ${a.inPlace === false ? 'disabled' : ''}>
             <div><b>Extract and free space as it goes</b><span>${a.inPlace === false ? 'Not for RAR: S-Zip reads RAR but may not change it (RAR\'s license), so it cannot shrink one as it goes.' : `The archive is deleted bit by bit as files come out${kept ? `; it keeps the ${count(kept)} ticked file${kept === 1 ? '' : 's'}` : ''}. Stop any time; nothing is lost.`}</span></div>
-            <div class="need">${p ? `needs ${bytes(p.need)} at peak` : ''}<br>${badge(freeOk())}</div>
+            <div class="need">${p ? `needs ${bytes(p.ready || !p.fitsSolid ? p.need : p.needSolid)} at peak` : ''}<br>${badge(freeOk())}</div>
           </label>
         </div>
         ${p ? `<div class="planbox">
@@ -677,7 +706,11 @@ function openExtract(mode = null) {
     $('#xCancel').onclick = () => (S.fromMenu ? invoke('close_window') : overlay(''));
     $('#xGo').onclick = () => {
       if (freeMode) {
-        const run = (keep) => startJob({ kind: 'inplace', archive: a.path, out: D.out, keep }, `Extracting ${a.name}`, `Into ${D.out}, freeing space as it goes`, { reopen: a.path });
+        const run = async (keep) => {
+          const risk = !p.ready && p.fitsSolid;
+          if (risk && !(await askRisk(p))) return draw();
+          startJob({ kind: 'inplace', archive: a.path, out: D.out, keep, riskSolid: risk }, `Extracting ${a.name}`, `Into ${D.out}, freeing space as it goes`, { reopen: a.path });
+        };
         if (p && p.running) run(specs());
         else askKeep(run, draw);
       } else {

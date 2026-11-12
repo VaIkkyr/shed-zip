@@ -27,6 +27,8 @@ const HELP: &str = "Shed-Zip (S-Zip) native: extract a zip or 7z while it shrink
                          (compress in place: needs only a little free space)
       --sources-list <file>  more files or folders to add, one per line
       folder  adds the folder itself;  folder\\*  adds what is in it
+      --risk-solid       also free a big file that is one solid block as it is written;
+                         a crash while it is written loses that one file
       --password <p>     the password of an encrypted RAR
       --threads <n>      worker threads (test and a: every core; extract and x: half)
 
@@ -50,6 +52,7 @@ struct Args {
     level: Option<i32>,
     move_files: bool,
     password: Option<String>,
+    risk_solid: bool,
 }
 
 fn parse() -> std::result::Result<Args, (String, i32)> {
@@ -60,6 +63,7 @@ fn parse() -> std::result::Result<Args, (String, i32)> {
     let (mut method, mut level, mut move_files) = ("deflate".to_string(), None, false);
     let mut listed: Vec<PathBuf> = Vec::new();
     let mut password: Option<String> = None;
+    let mut risk_solid = false;
     while let Some(a) = it.next() {
         let (name, inline) = match a.split_once('=') {
             Some((n, v)) if n.starts_with("--") => (n.to_string(), Some(v.to_string())),
@@ -81,6 +85,7 @@ fn parse() -> std::result::Result<Args, (String, i32)> {
             "--method" | "-m" => method = value("--method")?.to_lowercase(),
             "--level" => level = Some(value("--level")?.parse().map_err(|_| ("--level needs a number".to_string(), 1))?),
             "--move" => move_files = true,
+            "--risk-solid" => risk_solid = true,
             "--password" | "-p" => password = Some(value("--password")?),
             "--sources-list" => {
                 let file = value("--sources-list")?;
@@ -107,7 +112,7 @@ fn parse() -> std::result::Result<Args, (String, i32)> {
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         threads = if cmd == "test" || cmd == "a" { cores } else { (cores / 2).clamp(1, 8) };
     }
-    Ok(Args { cmd, archive: PathBuf::from(archive), out, sources, threads, yes, json, keep, method, level, move_files, password })
+    Ok(Args { cmd, archive: PathBuf::from(archive), out, sources, threads, yes, json, keep, method, level, move_files, password, risk_solid })
 }
 
 fn default_out(archive: &Path) -> PathBuf {
@@ -317,6 +322,7 @@ fn extract_with<R: PlanView>(args: &Args, out: &Path, kind: &str, start: impl Fn
                 if names.len() > 5 { ", ..." } else { "" }
             );
         },
+        solid_ok: args.risk_solid,
         on_progress: &move |p: &Status| {
             let pct = if p.total_out > 0 { p.out_bytes * 100 / p.total_out } else { 100 };
             s2.update(&format!(
@@ -342,7 +348,10 @@ fn extract_with<R: PlanView>(args: &Args, out: &Path, kind: &str, start: impl Fn
                 std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf()).display(),
                 duration(started.elapsed())
             );
-            0
+            for name in &done.lost {
+                eprintln!("Lost: {name}. The run was cut off while this solid file was written, so it could not be finished. Get it again from the original download.");
+            }
+            if done.lost.is_empty() { 0 } else { 4 }
         }
         Err(Fail::Refused { msg, report }) => {
             if let Some(r) = report {

@@ -119,20 +119,22 @@ pub struct Mark {
     pub data_start: u64,
     pub read: u64,
     pub written: u64,
+    pub mid: bool,
 }
 
 pub fn load_mark(path: &Path) -> Option<Mark> {
     let t = fs::read_to_string(path).ok()?;
     let v: Vec<u64> = t.split_whitespace().filter_map(|x| x.parse().ok()).collect();
     match v.as_slice() {
-        [lho, ds, r, w] => Some(Mark { lho: *lho, data_start: *ds, read: *r, written: *w }),
+        [lho, ds, r, w] => Some(Mark { lho: *lho, data_start: *ds, read: *r, written: *w, mid: false }),
+        [lho, ds, r, w, m] => Some(Mark { lho: *lho, data_start: *ds, read: *r, written: *w, mid: *m == 1 }),
         _ => None,
     }
 }
 
 fn save_mark(path: &Path, m: &Mark) -> io::Result<()> {
     let tmp = path.with_extension("new");
-    write_durable(&tmp, format!("{} {} {} {}\n", m.lho, m.data_start, m.read, m.written).as_bytes())?;
+    write_durable(&tmp, format!("{} {} {} {} {}\n", m.lho, m.data_start, m.read, m.written, m.mid as u8).as_bytes())?;
     rename_retry(&tmp, path)?;
     fsync_path(path)
 }
@@ -175,6 +177,7 @@ pub struct Big<'a> {
     pub free: &'a dyn Fn() -> u64,
     pub margin: u64,
     pub on_bytes: &'a dyn Fn(u64),
+    pub solid_ok: bool,
 }
 
 struct Run<'a, 'b> {
@@ -198,7 +201,7 @@ impl Run<'_, '_> {
         Ok(())
     }
 
-    fn boundary(&mut self, read: u64) -> Result<(), Error> {
+    fn boundary(&mut self, read: u64, mid: bool) -> Result<(), Error> {
         if read < self.mark.read + self.chunk {
             return Ok(());
         }
@@ -206,6 +209,7 @@ impl Run<'_, '_> {
         crash_point("stream-synced", None);
         self.mark.read = read;
         self.mark.written = self.written;
+        self.mark.mid = mid;
         save_mark(self.b.mark_path, &self.mark)?;
         crash_point("stream-marked", None);
         release(self.b.archive, self.mark.data_start, self.mark.data_start + read)?;
@@ -230,8 +234,13 @@ impl Run<'_, '_> {
     }
 }
 
-pub fn extract_big(b: &Big) -> Result<(), Error> {
-    let r = extract_big_inner(b);
+pub fn extract_big(b: &Big) -> Result<bool, Error> {
+    let done = fs::metadata(b.target).map(|m| m.is_file() && m.len() == b.entry.size).unwrap_or(false) && crate::inplace::crc_of_file(b.target).ok() == Some(b.entry.crc);
+    if !done && load_mark(b.mark_path).is_some_and(|m| m.lho == b.entry.lho && m.mid && m.read > 0) {
+        fs::remove_file(b.part).or_else(|x| if x.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(x) })?;
+        return Ok(true);
+    }
+    let r = extract_big_inner(b).map(|_| false);
     if r.is_err() && load_mark(b.mark_path).is_some_and(|m| m.lho == b.entry.lho && m.read == 0) {
         let _ = fs::remove_file(b.part);
         let _ = fs::remove_file(b.mark_path);
@@ -263,7 +272,7 @@ fn extract_big_inner(b: &Big) -> Result<(), Error> {
             let out = create_file(b.part)?;
             drop(out);
             let out = OpenOptions::new().read(true).write(true).open(b.part)?;
-            let m = Mark { lho: e.lho, data_start: ds, read: 0, written: 0 };
+            let m = Mark { lho: e.lho, data_start: ds, read: 0, written: 0, mid: false };
             save_mark(b.mark_path, &m)?;
             (m, out, crc32fast::Hasher::new())
         }
@@ -282,7 +291,7 @@ fn extract_big_inner(b: &Big) -> Result<(), Error> {
                 read_full(b.archive, &mut buf[..n], ds + pos)?;
                 r.emit(&buf[..n])?;
                 pos += n as u64;
-                r.boundary(pos)?;
+                r.boundary(pos, false)?;
             }
         }
         ZSTD => {
@@ -306,7 +315,9 @@ fn extract_big_inner(b: &Big) -> Result<(), Error> {
                         r.emit(&out_buf[..made])?;
                     }
                     if last == 0 && !full {
-                        r.boundary(pos + inb.pos() as u64)?;
+                        r.boundary(pos + inb.pos() as u64, false)?;
+                    } else if b.solid_ok && last != 0 {
+                        r.boundary(pos + inb.pos() as u64, true)?;
                     }
                 }
                 pos += n as u64;

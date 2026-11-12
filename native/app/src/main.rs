@@ -193,6 +193,9 @@ fn plan_extract(archive: String, out: String, keep: Vec<String>, password: Optio
         "running": r.running.as_ref().map(|x| json!({ "done": x.done, "total": x.total })),
         "problems": r.problems.iter().map(|p| format!("{}: {}", p.name, p.error)).collect::<Vec<_>>(),
         "text": plan::format_plan(&r),
+        "fitsSolid": !r.fits && r.fits_solid && r.problems.is_empty(),
+        "needSolid": r.need_solid,
+        "solid": r.solid,
     }))
 }
 
@@ -378,16 +381,16 @@ impl Problems for sevenz::inplace::Plan {
     }
 }
 
-fn inplace_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: PathBuf, keep: Vec<String>, password: Option<String>) -> u64 {
+fn inplace_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: PathBuf, keep: Vec<String>, password: Option<String>, risk_solid: bool) -> u64 {
     let live = Arc::new(Mutex::new(Sample::default()));
     let l2 = live.clone();
     let sample = move || l2.lock().unwrap().clone();
     let kind = any::kind_for_run(&archive, &out);
     spawn_job(app, jobs, sample, move |stop| match kind {
-        any::Kind::SevenZ => run_inplace(&live, &stop, &out, keep, "7z", |o| sevenz::inplace::extract(&archive, &out, o)),
+        any::Kind::SevenZ => run_inplace(&live, &stop, &out, keep, false, "7z", |o| sevenz::inplace::extract(&archive, &out, o)),
         any::Kind::Rar => run_rar_parts(&live, &stop, &archive, &out, &keep, password.as_deref()),
         any::Kind::Fast => Outcome::Failed(format!("Not started: {}.", any::FAST_IN_PLACE)),
-        any::Kind::Zip => run_inplace(&live, &stop, &out, keep, "zip", |o| inplace::extract(&archive, &out, o)),
+        any::Kind::Zip => run_inplace(&live, &stop, &out, keep, risk_solid, "zip", |o| inplace::extract(&archive, &out, o)),
     })
 }
 
@@ -420,7 +423,7 @@ fn run_rar_parts(live: &Mutex<Sample>, stop: &AtomicBool, archive: &Path, out: &
     }
 }
 
-fn run_inplace<R: Problems>(live: &Mutex<Sample>, stop: &AtomicBool, out: &Path, keep: Vec<String>, _kind: &str, start: impl FnOnce(&inplace::Options<R>) -> std::result::Result<inplace::Done, inplace::Fail<R>>) -> Outcome {
+fn run_inplace<R: Problems>(live: &Mutex<Sample>, stop: &AtomicBool, out: &Path, keep: Vec<String>, solid_ok: bool, _kind: &str, start: impl FnOnce(&inplace::Options<R>) -> std::result::Result<inplace::Done, inplace::Fail<R>>) -> Outcome {
     {
         let notes = Mutex::new(Vec::<String>::new());
         let on_progress = |s: &inplace::Status| {
@@ -434,6 +437,7 @@ fn run_inplace<R: Problems>(live: &Mutex<Sample>, stop: &AtomicBool, out: &Path,
             on_resume: &|done, total| notes.lock().unwrap().push(format!("Continued from {} of {}.", plan::count(done as u64), plan::count(total as u64))),
             on_missing: &|names| notes.lock().unwrap().push(format!("{} files finished earlier are no longer in the folder (moved or deleted?).", names.len())),
             on_progress: &on_progress,
+            solid_ok,
         };
         let result = start(&opts);
         let notes = notes.into_inner().unwrap().join(" ");
@@ -444,6 +448,9 @@ fn run_inplace<R: Problems>(live: &Mutex<Sample>, stop: &AtomicBool, out: &Path,
                     1 => "Archive keeps 1 file.".to_string(),
                     k => format!("Archive keeps {} files.", plan::count(k as u64)),
                 };
+                if !d.lost.is_empty() {
+                    return Outcome::Failed(format!("Lost: {}. The run was cut off while this solid file was written, so it could not be finished. Get it again from the original download. Everything else is out.", d.lost.join(", ")));
+                }
                 Outcome::Done { message: format!("{} files, {}. {after} {notes}", plan::count(d.total as u64), human_bytes(d.out_bytes)).trim().to_string(), output: Some(out.display().to_string()) }
             }
             Err(inplace::Fail::Refused { msg, report }) => Outcome::Failed(format!(
@@ -526,6 +533,8 @@ struct JobRequest {
     #[serde(default)]
     move_files: bool,
     password: Option<String>,
+    #[serde(default)]
+    risk_solid: bool,
 }
 
 #[tauri::command]
@@ -534,7 +543,7 @@ fn start_job(app: AppHandle, jobs: State<Jobs>, req: JobRequest) -> Result<u64, 
     match req.kind.as_str() {
         "test" => plain_job(app, &jobs, archive, None, req.password),
         "extract" => plain_job(app, &jobs, archive, Some(PathBuf::from(req.out.ok_or("no destination")?)), req.password),
-        "inplace" => Ok(inplace_job(app, &jobs, archive, PathBuf::from(req.out.ok_or("no destination")?), req.keep, req.password)),
+        "inplace" => Ok(inplace_job(app, &jobs, archive, PathBuf::from(req.out.ok_or("no destination")?), req.keep, req.password, req.risk_solid)),
         "pack" => {
             let name = match req.method.as_deref().unwrap_or("deflate") {
                 "lzma2" => "deflate",

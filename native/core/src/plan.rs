@@ -270,6 +270,9 @@ pub struct Report {
     pub keep_names: Vec<String>,
     pub keep_count: usize,
     pub keep_bytes: u64,
+    pub solid: Vec<String>,
+    pub need_solid: u64,
+    pub fits_solid: bool,
 }
 
 pub fn inspect(archive: &Path, out: &Path, keep_specs: &[String]) -> Result<Report> {
@@ -319,21 +322,32 @@ pub fn inspect(archive: &Path, out: &Path, keep_specs: &[String]) -> Result<Repo
     let keep_set: HashSet<String> = keep_names.iter().cloned().collect();
     let mut frames = std::collections::HashMap::new();
     let mut sim = simulate(&asc, size, vol.cluster, journal_bytes, index.comment.len() as u64, &keep_set, &limits(), &frames);
+    let mut sim_solid = simulate(&asc, size, vol.cluster, journal_bytes, index.comment.len() as u64, &keep_set, &limits(), &frames);
+    let mut solid_frames = std::collections::HashMap::new();
+    let mut solid: Vec<String> = Vec::new();
+    let mut hopeless = false;
     if same && crate::stream::volume_can_free(&archive) {
         let mut big: Vec<&Entry> = index.entries.iter().filter(|e| crate::stream::streamable(e) && !keep_set.contains(&e.name) && e.size > 2 * crate::stream::chunk()).collect();
         big.sort_by(|a, b| b.size.cmp(&a.size));
         for e in big {
-            if sim.peak + margin() <= vol.free {
+            if sim.peak + margin() <= vol.free || (hopeless && sim_solid.peak + margin() <= vol.free) {
                 break;
             }
             let fr = crate::stream::largest_frame(&f, e).unwrap_or(e.packed);
             frames.insert(e.lho, fr);
-            sim = simulate(&asc, size, vol.cluster, journal_bytes, index.comment.len() as u64, &keep_set, &limits(), &frames);
-            if crate::stream::need(e, fr) >= e.size && e.size + margin() > vol.free {
-                break;
+            if crate::stream::need(e, fr) >= e.size {
+                solid.push(e.name.clone());
+                hopeless |= e.size + margin() > vol.free;
+                solid_frames.insert(e.lho, 0);
+            } else {
+                solid_frames.insert(e.lho, fr);
             }
+            sim = simulate(&asc, size, vol.cluster, journal_bytes, index.comment.len() as u64, &keep_set, &limits(), &frames);
+            sim_solid = simulate(&asc, size, vol.cluster, journal_bytes, index.comment.len() as u64, &keep_set, &limits(), &solid_frames);
         }
     }
+    let need_solid = if same { sim_solid.peak } else { sim_solid.out + journal_bytes };
+    let fits_solid = !solid.is_empty() && vol.free >= need_solid + margin();
     let need = if same { sim.peak } else { sim.out + journal_bytes };
     let total_u = index.entries.iter().map(|e| e.size).sum();
     let kept: Vec<&Entry> = index.entries.iter().filter(|e| keep_set.contains(&e.name)).collect();
@@ -354,6 +368,9 @@ pub fn inspect(archive: &Path, out: &Path, keep_specs: &[String]) -> Result<Repo
         keep_count: kept.len(),
         keep_bytes,
         keep_names,
+        solid,
+        need_solid,
+        fits_solid,
         sim,
         index,
     })
@@ -416,6 +433,12 @@ pub fn format_plan(r: &Report) -> String {
     if let (true, Some((name, size))) = (r.same, &r.sim.peak_entry) {
         l.push(format!("  (peak while writing {name}, {})", human_bytes(*size)));
     }
+    if !r.fits && r.fits_solid {
+        l.push(row("with --risk-solid", human_bytes(r.need_solid), "fits"));
+        for name in &r.solid {
+            l.push(format!("  {name} is one solid block: a crash while it is written loses that file"));
+        }
+    }
     l.push(row("free when done", signed_bytes(r.free_after), ""));
     l.push(String::new());
     l.push("Checks".into());
@@ -447,6 +470,8 @@ pub fn format_plan(r: &Report) -> String {
     l.push(String::new());
     l.push(if r.problems.is_empty() && r.fits {
         format!("Ready. To start: szip extract \"{}\" \"{}\"", r.archive.display(), r.out.display())
+    } else if r.problems.is_empty() && r.fits_solid {
+        format!("Ready only at a risk. To start: szip extract \"{}\" \"{}\" --risk-solid", r.archive.display(), r.out.display())
     } else {
         "Not ready: nothing will be extracted until the checks above pass.".into()
     });
