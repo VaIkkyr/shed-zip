@@ -1,5 +1,5 @@
 use crate::crash::crash_point;
-use crate::decode::{STORED, ZSTD};
+use crate::decode::{DEFLATE, STORED, ZSTD};
 use crate::extract::create_file;
 use crate::fsx::{fsync_path, rename_retry, write_durable};
 use crate::index::Entry;
@@ -17,6 +17,7 @@ use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SP
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 const BUF: usize = 8 << 20;
+const WINDOW_32K: u64 = 32 << 10;
 pub const MARK_FILE: &str = "stream.txt";
 const FILE_SUPPORTS_SPARSE_FILES: u32 = 0x40;
 
@@ -25,7 +26,7 @@ pub fn chunk() -> u64 {
 }
 
 pub fn streamable(e: &Entry) -> bool {
-    !e.is_dir && matches!(e.method, STORED | ZSTD)
+    !e.is_dir && matches!(e.method, STORED | ZSTD | DEFLATE)
 }
 
 pub fn need(e: &Entry, held: u64) -> u64 {
@@ -35,6 +36,9 @@ pub fn need(e: &Entry, held: u64) -> u64 {
 pub fn held_back(f: &File, e: &Entry) -> io::Result<u64> {
     if e.method == STORED {
         return Ok(0);
+    }
+    if e.method == DEFLATE {
+        return Ok(WINDOW_32K);
     }
     let ds = crate::index::local_data_start(f, e).map_err(|x| io::Error::other(x.0))?;
     let mut head = vec![0u8; 18.min(e.packed as usize)];
@@ -208,7 +212,7 @@ fn save_state(path: &Path, m: &Mark, p: &Paused) -> io::Result<()> {
 fn load_state(path: &Path, m: &Mark) -> Result<Paused, Error> {
     let b = fs::read(path).map_err(|x| err(format!("the saved decoder state is missing ({x})")))?;
     let num = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
-    if b.len() != 33 + zblock::state_size() || num(0) != m.lho || num(1) != m.read || num(2) != m.written {
+    if b.len() < 33 || num(0) != m.lho || num(1) != m.read || num(2) != m.written {
         return Err(err("the saved decoder state does not match the run's record"));
     }
     Ok(Paused { window: num(3), checksum: b[32] == 1, state: b[33..].to_vec() })
@@ -390,6 +394,7 @@ fn extract_big_inner(b: &Big) -> Result<(), Error> {
     match e.method {
         STORED => stored(&mut r),
         ZSTD => zstd_blocks(&mut r),
+        DEFLATE => deflate_blocks(&mut r),
         m => Err(err(format!("\"{}\" is compressed with method {m}, which cannot be freed as it is written", e.name))),
     }?;
     if r.written != e.size {
@@ -535,4 +540,94 @@ fn zstd_streaming(r: &mut Run, from: u64) -> Result<(), Error> {
         return Err(err(format!("\"{}\" is damaged (the compressed data ends early)", e.name)));
     }
     Ok(())
+}
+
+struct Inflater {
+    z: Box<zlib_rs::c_api::z_stream>,
+}
+
+impl Inflater {
+    fn new() -> Result<Inflater, Error> {
+        let mut z = Box::new(zlib_rs::c_api::z_stream::default());
+        if zlib_rs::inflate::init(&mut z, zlib_rs::inflate::InflateConfig { window_bits: -15 }) != zlib_rs::ReturnCode::Ok {
+            return Err(err("the deflate decoder could not start"));
+        }
+        Ok(Inflater { z })
+    }
+
+    fn st(&mut self) -> &mut zlib_rs::inflate::InflateStream<'static> {
+        unsafe { zlib_rs::inflate::InflateStream::from_stream_mut(&mut *self.z) }.expect("an initialised inflate stream")
+    }
+}
+
+impl Drop for Inflater {
+    fn drop(&mut self) {
+        if let Some(s) = unsafe { zlib_rs::inflate::InflateStream::from_stream_mut(&mut *self.z) } {
+            zlib_rs::inflate::end(s);
+        }
+    }
+}
+
+fn deflate_blocks(r: &mut Run) -> Result<(), Error> {
+    use zlib_rs::{InflateFlush, ReturnCode};
+    let e = r.b.entry;
+    let damaged = |why: &str| err(format!("\"{}\" is damaged ({why})", e.name));
+    let mut inf = Inflater::new()?;
+    if r.mark.paused {
+        let p = load_state(&state_path(r.b.mark_path, r.mark.read), &r.mark)?;
+        let hist = history(&r.out, r.written, WINDOW_32K)?;
+        if !hist.is_empty() && zlib_rs::inflate::set_dictionary(inf.st(), &hist) != ReturnCode::Ok {
+            return Err(damaged("its saved window does not fit"));
+        }
+        let (bits, value) = (p.state.first().copied().unwrap_or(0), p.state.get(1).copied().unwrap_or(0));
+        if bits > 0 && zlib_rs::inflate::prime(inf.st(), bits as i32, value as i32) != ReturnCode::Ok {
+            return Err(damaged("its saved bits do not fit"));
+        }
+    }
+    let ds = r.mark.data_start;
+    let mut buf = vec![0u8; BUF];
+    let mut out = vec![0u8; 1 << 20];
+    let (mut win, mut n, mut off) = (r.mark.read, 0usize, 0usize);
+    let mut last = 0u8;
+    loop {
+        r.guard()?;
+        if off == n && win + (n as u64) < e.packed {
+            win += n as u64;
+            n = BUF.min((e.packed - win) as usize);
+            off = 0;
+            crate::prof::time(crate::prof::BIG_READ, || read_full(r.b.archive, &mut buf[..n], ds + win))?;
+        }
+        inf.z.next_in = buf[off..n].as_ptr();
+        inf.z.avail_in = (n - off) as u32;
+        inf.z.next_out = out.as_mut_ptr();
+        inf.z.avail_out = out.len() as u32;
+        let ret = crate::prof::time(crate::prof::BIG_DECODE, || unsafe { zlib_rs::inflate::inflate(inf.st(), InflateFlush::Block) });
+        let used = (n - off) - inf.z.avail_in as usize;
+        let made = out.len() - inf.z.avail_out as usize;
+        if used > 0 {
+            last = buf[off + used - 1];
+        }
+        off += used;
+        if made > 0 {
+            r.emit(&out[..made])?;
+        }
+        match ret {
+            ReturnCode::StreamEnd => return Ok(()),
+            ReturnCode::Ok | ReturnCode::BufError => {}
+            _ => return Err(damaged("its deflate data is invalid")),
+        }
+        if used == 0 && made == 0 {
+            return Err(damaged(if off == n && win + (n as u64) >= e.packed { "the compressed data ends early" } else { "its deflate data does not move forward" }));
+        }
+        let dt = inf.z.data_type;
+        if dt & 128 != 0 && dt & 64 == 0 && inf.z.avail_out > 0 {
+            let at = win + off as u64;
+            if r.due(at) {
+                let bits = (dt & 7) as u8;
+                let value = if bits > 0 { last >> (8 - bits) } else { 0 };
+                r.checkpoint(at, Some(&Paused { window: WINDOW_32K, checksum: false, state: vec![bits, value] }))?;
+                crash_point("deflate-paused", None);
+            }
+        }
+    }
 }

@@ -3275,6 +3275,7 @@ dependencies = [
  "unrar_sys",
  "windows",
  "windows-sys 0.61.2",
+ "zlib-rs",
  "zstd",
  "zstd-sys",
 ]
