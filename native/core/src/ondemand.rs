@@ -306,6 +306,62 @@ impl Source for FastSource<'_> {
     }
 }
 
+pub struct ZipSource<'a> {
+    index: &'a crate::index::Index,
+    nodes: Vec<Node>,
+    groups: Vec<Vec<usize>>,
+}
+
+const ZIP_GROUP_BYTES: u64 = 8 << 20;
+const ZIP_GROUP_FILES: usize = 256;
+
+fn filetime(m: crate::index::Mtime) -> u64 {
+    crate::wintime::system_time(m).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64 / 100 + 116_444_736_000_000_000).unwrap_or(0)
+}
+
+impl<'a> ZipSource<'a> {
+    pub fn new(index: &'a crate::index::Index) -> Self {
+        let nodes = index.entries.iter().map(|e| Node { name: e.name.clone(), parts: e.parts.clone(), is_dir: e.is_dir, size: if e.is_dir { 0 } else { e.size }, mtime: filetime(e.mtime), ctime: 0, atime: 0, attrs: 0 }).collect();
+        let mut order: Vec<usize> = (0..index.entries.len()).filter(|&i| !index.entries[i].is_dir && index.entries[i].size > 0).collect();
+        order.sort_by_key(|&i| index.entries[i].lho);
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut bytes = 0u64;
+        for i in order {
+            let packed = index.entries[i].packed;
+            if groups.last().is_none_or(|g| g.len() >= ZIP_GROUP_FILES || bytes + packed > ZIP_GROUP_BYTES) {
+                groups.push(Vec::new());
+                bytes = 0;
+            }
+            groups.last_mut().unwrap().push(i);
+            bytes += packed;
+        }
+        ZipSource { index, nodes, groups }
+    }
+}
+
+impl Source for ZipSource<'_> {
+    fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+    fn groups(&self) -> Vec<Vec<usize>> {
+        self.groups.clone()
+    }
+    fn read_group(&self, archive: &Path, g: usize, _threads: usize, _side: usize, stop: &AtomicBool, each: &mut dyn FnMut(usize, &mut dyn Read) -> Result<()>) -> Result<()> {
+        let group = self.groups.get(g).ok_or_else(|| err("no such group"))?;
+        let file = File::open(archive)?;
+        for &idx in group {
+            if stop.load(Relaxed) {
+                return Err(err(STOPPED));
+            }
+            let e = &self.index.entries[idx];
+            let mut r = crate::decode::reader(&file, e)?;
+            each(idx, &mut r).map_err(|x| if stop.load(Relaxed) { err(STOPPED) } else { err(format!("{}: {}", e.name, x.0)) })?;
+            io::copy(&mut r, &mut io::sink()).map_err(|x| err(format!("{}: {x}", e.name)))?;
+        }
+        Ok(())
+    }
+}
+
 fn target(out: &Path, parts: &[String]) -> PathBuf {
     let mut p = out.to_path_buf();
     for part in parts {
@@ -470,7 +526,28 @@ pub fn mount(archive: &Path, src: &dyn Source, out: &Path, threads: usize, progr
     ];
     let ctx = &*shared as *const Shared as *const core::ffi::c_void;
     root.conn = Some(unsafe { CfConnectSyncRoot(PCWSTR(root.path.as_ptr()), table.as_ptr(), Some(ctx), CF_CONNECT_FLAG_NONE) }.map_err(|e| err(format!("could not serve the folder ({e})")))?);
-    placeholders(items, out)?;
+    let filled: Vec<AtomicBool> = (0..items.len()).map(|_| AtomicBool::new(false)).collect();
+    let part = |idx: usize| -> PathBuf {
+        let dest = target(out, &items[idx].parts);
+        dest.with_file_name(format!("{}.szip-part", dest.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()))
+    };
+    let clean = || -> Vec<String> {
+        let mut left = Vec::new();
+        for (idx, it) in items.iter().enumerate() {
+            if it.is_dir || it.size == 0 || filled[idx].load(Relaxed) {
+                continue;
+            }
+            let _ = fs::remove_file(part(idx));
+            if let Err(e) = crate::fsx::remove_retry(&target(out, &it.parts)) {
+                left.push(format!("{}: its empty placeholder could not be taken away ({e})", it.name));
+            }
+        }
+        left
+    };
+    if let Err(e) = placeholders(items, out) {
+        clean();
+        return Err(e);
+    }
     let shown = t0.elapsed();
     ready(shown);
     let blocks: Vec<usize> = (0..groups.len()).collect();
@@ -524,13 +601,10 @@ pub fn mount(archive: &Path, src: &dyn Source, out: &Path, threads: usize, progr
             }
             served.lock().unwrap().push(idx);
         }
+        filled[idx].store(true, Relaxed);
         progress.files.fetch_add(1, Relaxed);
         progress.bytes.fetch_add(it.size, Relaxed);
         Ok(())
-    };
-    let part = |idx: usize| -> PathBuf {
-        let dest = target(out, &items[idx].parts);
-        dest.with_file_name(format!("{}.szip-part", dest.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()))
     };
     let write_whole = |idx: usize, data: &[u8]| -> Result<()> {
         let it = &items[idx];
@@ -559,6 +633,7 @@ pub fn mount(archive: &Path, src: &dyn Source, out: &Path, threads: usize, progr
             w.write_all(data)?;
             set_times(&w, it)?;
         }
+        filled[idx].store(true, Relaxed);
         progress.files.fetch_add(1, Relaxed);
         progress.bytes.fetch_add(it.size, Relaxed);
         Ok(())
@@ -574,6 +649,7 @@ pub fn mount(archive: &Path, src: &dyn Source, out: &Path, threads: usize, progr
                 }
                 r?;
                 served.lock().unwrap().push(idx);
+                filled[idx].store(true, Relaxed);
                 progress.files.fetch_add(1, Relaxed);
                 progress.bytes.fetch_add(it.size, Relaxed);
                 return Ok(());
@@ -644,6 +720,7 @@ pub fn mount(archive: &Path, src: &dyn Source, out: &Path, threads: usize, progr
             failures.lock().unwrap().push(format!("{}: could not turn into a normal file ({e})", items[*idx].name));
         }
     }
+    failures.lock().unwrap().extend(clean());
     drop(root);
     drop(shared);
     if stop.load(Relaxed) {

@@ -661,7 +661,8 @@ fn run() -> Result<i32> {
             let report = match &o {
                 any::Opened::SevenZ(s) => szip_core::ondemand::mount(&archive, &szip_core::ondemand::SevenSource::new(s), &out, args.threads, &progress, &STOP, ready),
                 any::Opened::Fast(f) => szip_core::ondemand::mount(&archive, &szip_core::ondemand::FastSource::new(f), &out, args.threads, &progress, &STOP, ready),
-                _ => Err(szip_core::err("only .szip and .7z archives open as a folder for now")),
+                any::Opened::Zip(z) => szip_core::ondemand::mount(&archive, &szip_core::ondemand::ZipSource::new(&z.index), &out, args.threads, &progress, &STOP, ready),
+                _ => Err(szip_core::err("a RAR does not open as a folder yet: use szip x")),
             };
             done.store(true, Ordering::Relaxed);
             let _ = h.join();

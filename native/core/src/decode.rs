@@ -155,6 +155,68 @@ fn pump(e: &Entry, src: &mut dyn Read, out: &mut dyn Write, buf: &mut [u8]) -> R
     check(e, total, crc.finalize())
 }
 
+struct Verified<'a> {
+    inner: Box<dyn Read + 'a>,
+    e: &'a Entry,
+    total: u64,
+    crc: crc32fast::Hasher,
+    checked: bool,
+}
+
+impl Verified<'_> {
+    fn verify(&mut self) -> std::io::Result<()> {
+        if !self.checked {
+            self.checked = true;
+            check(self.e, self.total, self.crc.clone().finalize()).map_err(|x| std::io::Error::new(std::io::ErrorKind::InvalidData, x.0))?;
+        }
+        Ok(())
+    }
+}
+
+impl Read for Verified<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.total == self.e.size && !buf.is_empty() {
+            self.verify()?;
+            let mut extra = [0u8; 1];
+            if self.inner.read(&mut extra)? > 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, too_big(self.e).0));
+            }
+            return Ok(0);
+        }
+        let want = buf.len().min((self.e.size - self.total).min(usize::MAX as u64) as usize);
+        let n = self.inner.read(&mut buf[..want]).map_err(|x| std::io::Error::new(std::io::ErrorKind::InvalidData, damaged(self.e, x).0))?;
+        if n == 0 {
+            self.verify()?;
+            return Ok(0);
+        }
+        self.crc.update(&buf[..n]);
+        self.total += n as u64;
+        if self.total == self.e.size {
+            self.verify()?;
+        }
+        Ok(n)
+    }
+}
+
+pub fn reader<'a>(file: &'a File, e: &'a Entry) -> Result<Box<dyn Read + 'a>> {
+    let inner: Box<dyn Read + 'a> = if e.packed == 0 {
+        Box::new(std::io::empty())
+    } else {
+        let range = BufReader::with_capacity(STREAM_BUF, RangeReader::new(file, e.data_start, e.packed));
+        match e.method {
+            STORED => Box::new(range),
+            DEFLATE => Box::new(flate2::bufread::DeflateDecoder::new(range)),
+            ZSTD => {
+                let mut d = zstd::stream::read::Decoder::with_buffer(range)?;
+                d.window_log_max(31)?;
+                Box::new(d)
+            }
+            m => return Err(err(format!("\"{}\" is compressed with {}, which this version cannot read", e.name, method_name(m)))),
+        }
+    };
+    Ok(Box::new(Verified { inner, e, total: 0, crc: crc32fast::Hasher::new(), checked: false }))
+}
+
 const SPLIT_MIN: u64 = 32 << 20;
 const SPLIT_WINDOW: usize = 256 << 20;
 const SPLIT_FRAME_MAX: u64 = 256 << 20;
