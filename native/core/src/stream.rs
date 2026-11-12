@@ -119,6 +119,23 @@ pub fn make_sparse(f: &File) -> io::Result<()> {
     ioctl(f, FSCTL_SET_SPARSE, std::ptr::null(), 0)
 }
 
+pub fn punch(f: &File, from: u64, to: u64) -> io::Result<()> {
+    if to <= from {
+        return Ok(());
+    }
+    let z = FILE_ZERO_DATA_INFORMATION { FileOffset: from as i64, BeyondFinalZero: to as i64 };
+    ioctl(f, FSCTL_SET_ZERO_DATA, &z as *const _ as *const _, std::mem::size_of::<FILE_ZERO_DATA_INFORMATION>() as u32)
+}
+
+pub fn shrink(f: &File, end: u64) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = f.metadata()?;
+    if meta.len() > end && meta.file_attributes() & 0x200 != 0 {
+        let _ = punch(f, end, meta.len());
+    }
+    f.set_len(end)
+}
+
 fn release(f: &File, from: u64, to: u64) -> io::Result<()> {
     if to <= from {
         return Ok(());

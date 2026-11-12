@@ -472,7 +472,7 @@ fn seal(fh: &File, h: &Header, version: (u8, u8), cut: u64, left: usize) -> Resu
     write_all_at(fh, &build_start(version, cut - START_LEN, hb.len() as u64, crc32fast::hash(&hb)), 0)?;
     fh.sync_all()?;
     crash_point("start-written", None);
-    fh.set_len(cut + hb.len() as u64)?;
+    crate::stream::shrink(fh, cut + hb.len() as u64)?;
     fh.sync_all()?;
     crash_point("truncated", None);
     Ok(())
@@ -674,6 +674,9 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, opt: &Options<Plan>
         fh = OpenOptions::new().read(true).write(true).open(archive)?;
     }
     verify_archive(&fh, &meta, h, version, phase, cut_at, blocks_left(&st, cut_at))?;
+    if crate::stream::volume_can_free(archive) {
+        let _ = crate::stream::make_sparse(&fh);
+    }
     let missing = recover_done(out, &o, blocks_left(&st, cut_at));
     if !missing.is_empty() {
         (opt.on_missing)(&missing);

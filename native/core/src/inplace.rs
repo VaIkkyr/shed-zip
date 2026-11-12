@@ -4,7 +4,7 @@ use crate::fsx::{self, fsync_path, remove_retry, rename_retry, write_all_at};
 use crate::index::{local_data_start, read_at, set_spans, Entry};
 use crate::journal::{self, Loaded, Meta, Paths, Phase, ProgressWriter, State};
 use crate::names::{windows_parts, PART_SUFFIX};
-use crate::plan::{self, keep_path, limits, resolve_keep, should_seal, Report};
+use crate::plan::{self, keep_path, limits, resolve_keep, should_cut, Report};
 use crate::prof;
 use crate::stream;
 use crate::wintime::system_time;
@@ -143,8 +143,16 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options, resume
     let total_out: u64 = entries.iter().map(|e| e.size).sum();
     let lim = limits();
     let kp = keep_path(archive);
-    let remaining = |x: u64| entries.iter().filter(move |e| e.lho < x).map(|e| e.raw.as_slice());
-    let done_count = |x: u64| total - entries.iter().filter(|e| e.lho < x).count();
+    let in_order = entries.windows(2).all(|w| w[0].lho <= w[1].lho);
+    let below = |x: u64| if in_order { entries.partition_point(|e| e.lho < x) } else { entries.iter().filter(|e| e.lho < x).count() };
+    let remaining = |x: u64| -> Box<dyn Iterator<Item = &[u8]> + '_> {
+        if in_order {
+            Box::new(entries[..entries.partition_point(|e| e.lho < x)].iter().map(|e| e.raw.as_slice()))
+        } else {
+            Box::new(entries.iter().filter(move |e| e.lho < x).map(|e| e.raw.as_slice()))
+        }
+    };
+    let done_count = |x: u64| total - below(x);
     let kept_from = |x: u64| {
         let mut v: Vec<&Entry> = entries.iter().filter(|e| keep.contains(&e.name) && e.lho >= x).collect();
         v.sort_by(|a, b| b.lho.cmp(&a.lho));
@@ -194,6 +202,12 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options, resume
 
     let mut todo: Vec<&Entry> = entries.iter().filter(|e| e.lho < cut_at).collect();
     todo.sort_by(|a, b| b.lho.cmp(&a.lho));
+    let mut tail_after = vec![0u64; todo.len() + 1];
+    for j in (0..todo.len()).rev() {
+        tail_after[j] = tail_after[j + 1] + todo[j].raw.len() as u64;
+    }
+    tail_after.remove(0);
+    tail_after.push(0);
     let dirs: Vec<PathBuf> = todo.iter().filter_map(|e| target_path(out, e).ok().and_then(|t| if e.is_dir { Some(t) } else { t.parent().map(Path::to_path_buf) })).collect();
     fsx::make_dirs(dirs.iter().map(|p| p.as_path()))?;
     if resumed {
@@ -209,7 +223,7 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options, resume
     let stop = o.stop;
     let mark_path = jp.dir.join(stream::MARK_FILE);
     let can_free = stream::volume_can_free(archive);
-    let mut sparse = false;
+    let mut sparse = can_free && stream::make_sparse(&fh).is_ok();
     let mut i = 0;
     while i < todo.len() {
         if stop.load(Relaxed) {
@@ -251,7 +265,7 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options, resume
                 return Err(Fail::Failed { msg: x.0, done: Some((done_count(cut_at), total)), interrupted: false });
             }
             out_bytes += e0.size;
-            let x = if entries.iter().any(|e| e.lho < e0.lho) { e0.lho } else { 0 };
+            let x = if below(e0.lho) > 0 { e0.lho } else { 0 };
             progress.write(Phase::Cutting, x)?;
             let cut = seal(&fh, x, remaining(x), &comment).and_then(|_| progress.write(Phase::Sealed, x));
             if let Err(e) = cut {
@@ -286,7 +300,7 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options, resume
             batch.push(e);
             span += e.span_end - e.lho;
             need += add;
-            if should_seal(span, batch.len(), &lim) {
+            if should_cut(span, batch.len(), tail_after[i + batch.len() - 1], &lim) {
                 break;
             }
         }
@@ -340,7 +354,7 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options, resume
         }
         if good > 0 {
             let lowest = batch[good - 1].lho;
-            let x = if entries.iter().any(|e| e.lho < lowest) { lowest } else { 0 };
+            let x = if below(lowest) > 0 { lowest } else { 0 };
             prof::time(prof::RECORD, || progress.write(Phase::Cutting, x))?;
             crash_point("cutting-recorded", None);
             let cut = prof::time(prof::SEAL, || seal(&fh, x, remaining(x), &comment)).and_then(|_| prof::time(prof::RECORD, || progress.write(Phase::Sealed, x)));
@@ -494,7 +508,7 @@ fn seal<'a>(fh: &File, cut: u64, raws: impl Iterator<Item = &'a [u8]>, comment: 
     write_all_at(fh, &tail[half..], cut + half as u64)?;
     fh.sync_all()?;
     crash_point("tail-written", None);
-    fh.set_len(cut + tail.len() as u64)?;
+    stream::shrink(fh, cut + tail.len() as u64)?;
     fh.sync_all()?;
     crash_point("truncated", None);
     Ok(())

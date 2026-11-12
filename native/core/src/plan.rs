@@ -30,6 +30,12 @@ pub fn limits() -> Limits {
     }
 }
 
+pub const TAIL_CHEAP: u64 = 256 << 10;
+
+pub fn should_cut(span: u64, n: usize, tail: u64, l: &Limits) -> bool {
+    span >= l.batch_bytes || (n >= l.batch_count && (tail <= TAIL_CHEAP || span >= tail.saturating_mul(8)))
+}
+
 pub fn should_seal(span: u64, n: usize, l: &Limits) -> bool {
     span >= l.batch_bytes || n >= l.batch_count
 }
@@ -199,7 +205,7 @@ pub fn simulate(asc: &[&Entry], archive_len: u64, cluster: u64, journal_bytes: u
         }
         span += e.span_end - e.lho;
         n += 1;
-        if k == 0 || should_seal(span, n, l) {
+        if k == 0 || should_cut(span, n, raw_before[k], l) {
             seal_at(k, &mut len, &mut freed, 0);
             span = 0;
             n = 0;
