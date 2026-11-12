@@ -410,6 +410,7 @@ pub fn extract(archive: &Path, out: &Path, o: &Options<Plan>) -> std::result::Re
         Loaded::None => None,
         Loaded::State(s) => Some(*s),
     };
+    let resumed = state.is_some();
     let state = match state {
         Some(s) => {
             if !o.keep.is_empty() {
@@ -447,7 +448,7 @@ pub fn extract(archive: &Path, out: &Path, o: &Options<Plan>) -> std::result::Re
             create(&jp, &archive, &report.opened, &report.keep_names)?
         }
     };
-    run(&archive, &out, &jp, state, o)
+    run(&archive, &out, &jp, state, o, resumed)
 }
 
 enum Res {
@@ -531,29 +532,34 @@ fn extract_block(archive: &Path, o: &Opened, out: &Path, k: usize, threads: u32,
     let r = each_file(o, archive, &file, k, threads, stop, |i, r| {
         crash_point("entry-start", None);
         let target = file_target(out, o, i)?;
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let part = part_path(&target);
-        let mut w = create_file(&part)?;
+        let mut out_f = match fsx::Out::create(&target, &part) {
+            Ok(f) => f,
+            Err(x) if x.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fsx::Out::create(&target, &part)?
+            }
+            Err(x) => return Err(x.into()),
+        };
         let written = (|| -> Result<()> {
+            let w = out_f.file();
             {
-                let mut fw = FirstWrite { inner: &mut w, fired: false };
+                let mut fw = FirstWrite { inner: w, fired: false };
                 copy_all(r, &mut fw)?;
             }
-            set_times(&w, &o.header.items[i])?;
-            w.sync_all()?;
+            set_times(w, &o.header.items[i])?;
+            fsx::flush_no_sync(w)?;
             Ok(())
         })();
-        drop(w);
         if let Err(x) = written {
-            let _ = fs::remove_file(&part);
+            out_f.abandon();
             return Err(x);
         }
         crash_point("written", None);
-        rename_retry(&part, &target)?;
-        fsync_path(&target)?;
-        crash_point("renamed", None);
+        out_f.finish(&target)?;
+        crash_point("kept", None);
         live.fetch_add(o.header.items[i].size, Relaxed);
         live_n.fetch_add(1, Relaxed);
         done.push(target);
@@ -626,7 +632,7 @@ fn make_empty_items(out: &Path, o: &Opened) -> Result<()> {
     Ok(())
 }
 
-fn run(archive: &Path, out: &Path, jp: &Paths, state: State, opt: &Options<Plan>) -> std::result::Result<Done, Fail<Plan>> {
+fn run(archive: &Path, out: &Path, jp: &Paths, state: State, opt: &Options<Plan>, resumed: bool) -> std::result::Result<Done, Fail<Plan>> {
     let State { meta, opened: o, progress: last } = state;
     let h = &o.header;
     let version = o.start.version;
@@ -675,6 +681,16 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, opt: &Options<Plan>
     make_empty_items(out, &o)?;
 
     let mut next = blocks_left(&st, cut_at);
+    let todo: Vec<usize> = o.folder_items[..next].iter().flatten().copied().collect();
+    let dirs: Vec<PathBuf> = todo.iter().filter_map(|&i| file_target(out, &o, i).ok().and_then(|t| t.parent().map(Path::to_path_buf))).collect();
+    fsx::make_dirs(dirs.iter().map(|p| p.as_path()))?;
+    if resumed {
+        for &i in &todo {
+            if let Ok(t) = file_target(out, &o, i) {
+                let _ = fs::remove_file(part_path(&t));
+            }
+        }
+    }
     let mut out_bytes: u64 = o.folder_items[next..].iter().flatten().map(|i| h.items[*i].size).sum();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(opt.threads.max(1)).build().map_err(|e| err(e.to_string()))?;
     let stop = opt.stop;
