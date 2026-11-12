@@ -140,7 +140,7 @@ pub fn shrink(f: &File, end: u64) -> io::Result<()> {
     f.set_len(end)
 }
 
-fn release(f: &File, from: u64, to: u64) -> io::Result<()> {
+pub(crate) fn release(f: &File, from: u64, to: u64) -> io::Result<()> {
     if to <= from {
         return Ok(());
     }

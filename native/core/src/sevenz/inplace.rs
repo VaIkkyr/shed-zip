@@ -1,5 +1,6 @@
 use super::extract::{block_threads, each_file, set_times, target};
 use super::header::{build_header, build_start, header_for, parse_header, parse_start, Header, Item, START_LEN};
+use super::stream as sstream;
 use super::{analyze, Opened};
 use crate::crash::{crash_point, observe_archive};
 use crate::extract::create_file;
@@ -7,7 +8,7 @@ use crate::fsx::{self, fsync_path, remove_retry, rename_retry, write_all_at, wri
 use crate::index::{read_at, Problem};
 use crate::inplace::{crc_of_file, part_path, swap_in_keep, Done, Fail, Options, Status};
 use crate::journal::{self, init_progress, read_progress, sha256_hex, Paths, Phase, ProgressWriter};
-use crate::plan::{count, keep_path, limits, match_keep, out_dir_problems, should_seal, Running, MARGIN};
+use crate::plan::{count, keep_path, limits, margin, match_keep, out_dir_problems, should_seal, Running};
 use crate::{err, human_bytes, Error, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-const BLOCK_MARGIN: u64 = 256 << 20;
+fn block_margin() -> u64 {
+    std::env::var("SHEDZIP_TEST_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(256 << 20)
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -191,7 +194,7 @@ fn layout_problems(o: &Opened, name: &str) -> Vec<Problem> {
     Vec::new()
 }
 
-fn simulate(o: &Opened, cluster: u64, journal_bytes: u64, kept: &[bool]) -> (u64, Option<(String, u64)>, u64, u64) {
+fn simulate(o: &Opened, cluster: u64, journal_bytes: u64, kept: &[bool], streamed: &[bool]) -> (u64, Option<(String, u64)>, u64, u64) {
     let h = &o.header;
     let round = |n: u64| if n == 0 { 0 } else { n.div_ceil(cluster) * cluster };
     let lim = limits();
@@ -199,10 +202,33 @@ fn simulate(o: &Opened, cluster: u64, journal_bytes: u64, kept: &[bool]) -> (u64
     let (mut written, mut freed, mut len) = (journal_bytes as i128, 0i128, o.size as i128);
     let (mut peak, mut peak_block, mut out, mut seals) = (written, None, 0u64, 0u64);
     let (mut span, mut n) = (0u64, 0usize);
+    let cut_len = |k: usize| ((if k == 0 { START_LEN } else { spans[k].0 }) + header_for(h, k, &|_| true).len() as u64) as i128;
     for k in (0..h.folders.len()).rev() {
         let files = &o.folder_items[k];
         let size: u64 = files.iter().map(|i| round(h.items[*i].size)).sum();
         let plen = spans[k].1;
+        if streamed[k] {
+            if n > 0 {
+                let new_len = cut_len(k + 1);
+                freed += len - new_len;
+                len = new_len;
+                span = 0;
+                n = 0;
+                seals += 1;
+            }
+            let during = written - freed + round(super::stream::need(o, k)) as i128;
+            if during > peak {
+                peak = during;
+                peak_block = Some((files.first().map(|i| h.items[*i].name.clone()).unwrap_or_default(), block_size(o, k)));
+            }
+            written += size as i128;
+            out += size;
+            let new_len = cut_len(k);
+            freed += len - new_len;
+            len = new_len;
+            seals += 1;
+            continue;
+        }
         written += size as i128 + if kept[k] { plen as i128 } else { 0 };
         out += size;
         if written - freed > peak {
@@ -212,8 +238,7 @@ fn simulate(o: &Opened, cluster: u64, journal_bytes: u64, kept: &[bool]) -> (u64
         span += plen;
         n += files.len();
         if k == 0 || should_seal(span, n, &lim) {
-            let cut = if k == 0 { START_LEN } else { spans[k].0 };
-            let new_len = (cut + header_for(h, k, &|_| true).len() as u64) as i128;
+            let new_len = cut_len(k);
             freed += len - new_len;
             len = new_len;
             span = 0;
@@ -286,7 +311,20 @@ pub fn inspect(archive: &Path, out: &Path, keep_specs: &[String]) -> Result<Plan
     let vol = fsx::volume(&out);
     let same = fsx::same_volume(&archive, &out);
     let journal_bytes = if running.is_some() { 0 } else { (opened.size - opened.tail_at) * 2 + 3 * vol.cluster };
-    let (peak, peak_block, out_bytes, seals) = simulate(&opened, vol.cluster, journal_bytes, &kept);
+    let mut streamed = vec![false; opened.header.folders.len()];
+    let mut sim = simulate(&opened, vol.cluster, journal_bytes, &kept, &streamed);
+    if same && crate::stream::volume_can_free(&archive) {
+        let mut big: Vec<usize> = (0..streamed.len()).filter(|&k| super::stream::streamable(&opened, k) && super::stream::need(&opened, k) < block_size(&opened, k)).collect();
+        big.sort_by_key(|&k| std::cmp::Reverse(block_size(&opened, k)));
+        for k in big {
+            if sim.0 + margin() <= vol.free {
+                break;
+            }
+            streamed[k] = true;
+            sim = simulate(&opened, vol.cluster, journal_bytes, &kept, &streamed);
+        }
+    }
+    let (peak, peak_block, out_bytes, seals) = sim;
     let need = if same { peak } else { out_bytes + journal_bytes };
     let keep_bytes: u64 = opened.header.items.iter().filter(|i| keep.contains(&i.name)).map(|i| i.size).sum();
     let need = need + keep_bytes;
@@ -305,7 +343,7 @@ pub fn inspect(archive: &Path, out: &Path, keep_specs: &[String]) -> Result<Plan
         peak_block,
         seals,
         need,
-        fits: vol.free >= need + MARGIN,
+        fits: vol.free >= need + margin(),
         free_after,
         keep_count,
         keep_extra: 0,
@@ -350,7 +388,7 @@ pub fn format_plan(r: &Plan) -> String {
     l.push(String::new());
     l.push(format!("Free space on the output drive: {}", human_bytes(r.free)));
     l.push(row("normal extraction needs", human_bytes(r.total_u), if r.free >= r.total_u { "fits" } else { "does not fit" }));
-    let spare = format!("does not fit (it keeps {} spare)", human_bytes(MARGIN));
+    let spare = format!("does not fit (it keeps {} spare)", human_bytes(margin()));
     l.push(row("S-Zip needs at peak", human_bytes(r.need), if r.fits { "fits" } else { &spare }));
     if let (true, Some((name, size))) = (r.same, &r.peak_block) {
         l.push(format!("  (peak while writing the solid block that starts with {name}, {} unpacked)", human_bytes(*size)));
@@ -674,9 +712,7 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, opt: &Options<Plan>
         fh = OpenOptions::new().read(true).write(true).open(archive)?;
     }
     verify_archive(&fh, &meta, h, version, phase, cut_at, blocks_left(&st, cut_at))?;
-    if crate::stream::volume_can_free(archive) {
-        let _ = crate::stream::make_sparse(&fh);
-    }
+    let can_stream = crate::stream::volume_can_free(archive) && crate::stream::make_sparse(&fh).is_ok() && fsx::same_volume(archive, out);
     let missing = recover_done(out, &o, blocks_left(&st, cut_at));
     if !missing.is_empty() {
         (opt.on_missing)(&missing);
@@ -684,13 +720,26 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, opt: &Options<Plan>
     make_empty_items(out, &o)?;
 
     let mut next = blocks_left(&st, cut_at);
+    let mark_path = jp.dir.join(sstream::MARK_FILE);
+    if mark_path.exists() && sstream::load_mark(&mark_path).is_none() {
+        return Err(err(format!("the record of where the run stopped inside a solid block is damaged (\"{}\"), so nothing was touched", mark_path.display())).into());
+    }
+    if sstream::load_mark(&mark_path).is_some_and(|m| m.k >= next) {
+        remove_retry(&mark_path)?;
+    }
+    let marked = sstream::load_mark(&mark_path).map(|m| m.k);
     let todo: Vec<usize> = o.folder_items[..next].iter().flatten().copied().collect();
     let dirs: Vec<PathBuf> = todo.iter().filter_map(|&i| file_target(out, &o, i).ok().and_then(|t| t.parent().map(Path::to_path_buf))).collect();
     fsx::make_dirs(dirs.iter().map(|p| p.as_path()))?;
     if resumed {
-        for &i in &todo {
-            if let Ok(t) = file_target(out, &o, i) {
-                let _ = fs::remove_file(part_path(&t));
+        for (k, items) in o.folder_items[..next].iter().enumerate() {
+            if Some(k) == marked {
+                continue;
+            }
+            for &i in items {
+                if let Ok(t) = file_target(out, &o, i) {
+                    let _ = fs::remove_file(part_path(&t));
+                }
             }
         }
     }
@@ -702,8 +751,58 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, opt: &Options<Plan>
             return Err(Fail::Stopped { msg: String::new(), done: done_count(cut_at), total });
         }
         let free = fsx::volume(out).free;
+        let k0 = next - 1;
+        let first0 = o.folder_items[k0].first().map(|i| h.items[*i].name.as_str()).unwrap_or("");
+        let marked = sstream::load_mark(&mark_path).is_some_and(|m| m.k == k0);
+        if marked || (can_stream && sstream::streamable(&o, k0) && block_size(&o, k0) + block_margin() > free) {
+            if !marked && sstream::need(&o, k0) + block_margin() > free {
+                let msg = format!(
+                    "not enough free space for the solid block that starts with \"{first0}\": even freed as it is written it needs {}, and {} is free",
+                    human_bytes(sstream::need(&o, k0) + block_margin()),
+                    human_bytes(free)
+                );
+                return Err(Fail::Stopped { msg, done: done_count(cut_at), total });
+            }
+            observe_archive(archive);
+            let base = out_bytes;
+            let done_now = done_count(cut_at);
+            let archive_len = fh.metadata().map(|m| m.len()).unwrap_or(0);
+            let shown = std::cell::Cell::new((0u64, free));
+            let free_now = || fsx::volume(out).free;
+            let on_bytes = |n: u64, files: usize| {
+                let (at, mut free) = shown.get();
+                if n >= at + (256 << 20) {
+                    free = fsx::volume(out).free;
+                    shown.set((n, free));
+                }
+                (opt.on_progress)(&Status { done: (done_now + files).min(total), total, out_bytes: base + n, total_out, archive_len, free, name: first0 });
+            };
+            let job = sstream::Job { archive: &fh, o: &o, k: k0, out, mark_path: &mark_path, stop, free: &free_now, margin: block_margin(), on_bytes: &on_bytes };
+            if let Err(x) = sstream::run(&job) {
+                if stop.load(Relaxed) {
+                    return Err(Fail::Stopped { msg: String::new(), done: done_count(cut_at), total });
+                }
+                return Err(Fail::Failed { msg: x.0, done: Some((done_count(cut_at), total)), interrupted: false });
+            }
+            out_bytes += block_size(&o, k0);
+            let x = if k0 == 0 { START_LEN } else { st[k0] };
+            progress.write(Phase::Cutting, x)?;
+            crash_point("cutting-recorded", None);
+            let cut = seal(&fh, h, version, x, k0).and_then(|_| progress.write(Phase::Sealed, x));
+            if let Err(e) = cut {
+                return Err(Fail::Failed { msg: e.0, done: Some((done_count(cut_at), total)), interrupted: true });
+            }
+            cut_at = x;
+            next = k0;
+            drop(fh);
+            fh = OpenOptions::new().read(true).write(true).open(archive)?;
+            remove_retry(&mark_path)?;
+            crash_point("sealed-recorded", Some(archive));
+            (opt.on_progress)(&Status { done: done_count(cut_at), total, out_bytes, total_out, archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0), free: fsx::volume(out).free, name: first0 });
+            continue;
+        }
         let mut batch: Vec<usize> = Vec::new();
-        let (mut span, mut files, mut need) = (0u64, 0usize, BLOCK_MARGIN);
+        let (mut span, mut files, mut need) = (0u64, 0usize, block_margin());
         while batch.len() < next {
             let k = next - 1 - batch.len();
             let add = block_size(&o, k) + if kept[k] { spans[k].1 } else { 0 };
@@ -712,8 +811,8 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, opt: &Options<Plan>
                     let first = o.folder_items[k].first().map(|i| h.items[*i].name.as_str()).unwrap_or("");
                     let msg = format!(
                         "not enough free space for the solid block that starts with \"{first}\": it needs {} with {} spare, and {} is free",
-                        human_bytes(add + BLOCK_MARGIN),
-                        human_bytes(BLOCK_MARGIN),
+                        human_bytes(add + block_margin()),
+                        human_bytes(block_margin()),
                         human_bytes(free)
                     );
                     return Err(Fail::Stopped { msg, done: done_count(cut_at), total });

@@ -2,6 +2,7 @@ pub mod decode;
 pub mod extract;
 pub mod header;
 pub mod inplace;
+pub mod stream;
 pub mod write;
 
 use crate::index::{read_at, Problem};

@@ -180,6 +180,29 @@ fn keep_on_close(f: &File) -> io::Result<()> {
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+fn rename_open(f: &File, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{FileRenameInfo, SetFileInformationByHandle};
+    let full: Vec<u16> = std::path::absolute(to)?.as_os_str().encode_wide().collect();
+    let pre = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let name: Vec<u16> = if full.starts_with(&pre(r"\\?\")) {
+        full
+    } else if full.starts_with(&pre(r"\\")) {
+        pre(r"\\?\UNC\").into_iter().chain(full[2..].iter().copied()).collect()
+    } else {
+        pre(r"\\?\").into_iter().chain(full).collect()
+    };
+    let bytes = name.len() * 2;
+    let mut buf = vec![0u64; (20 + bytes + 2).div_ceil(8).max(3)];
+    let p = buf.as_mut_ptr() as *mut u8;
+    unsafe {
+        *p = 1;
+        std::ptr::write_unaligned(p.add(16) as *mut u32, bytes as u32);
+        std::ptr::copy_nonoverlapping(name.as_ptr() as *const u8, p.add(20), bytes);
+    }
+    let ok = unsafe { SetFileInformationByHandle(f.as_raw_handle() as _, FileRenameInfo, buf.as_ptr() as *const _, (buf.len() * 8) as u32) };
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
 fn guard_works(dir: &Path) -> bool {
     let probe = dir.join(format!(".shedzip-probe-{}", std::process::id()));
     let Ok(f) = crate::extract::create_with(&probe, GUARD_ACCESS, GUARD_FLAGS) else { return false };
@@ -230,6 +253,17 @@ impl Out {
                 drop(f);
                 rename_retry(&part, target)
             }
+        }
+    }
+
+    pub fn hold(self, part: &Path) -> io::Result<Out> {
+        match self {
+            Out::Guarded(f) => {
+                rename_open(&f, part)?;
+                keep_on_close(&f)?;
+                Ok(Out::Part(f, part.to_path_buf()))
+            }
+            p => Ok(p),
         }
     }
 
