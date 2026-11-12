@@ -11,6 +11,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub const MARGIN: u64 = 512 << 20;
+
+pub fn margin() -> u64 {
+    std::env::var("SHEDZIP_TEST_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(MARGIN)
+}
 pub const KEEP_SUFFIX: &str = ".shedzip-keep";
 
 pub struct Limits {
@@ -141,9 +145,10 @@ pub struct Sim {
     pub peak_entry: Option<(String, u64)>,
     pub out: u64,
     pub seals: u64,
+    pub streamed: usize,
 }
 
-pub fn simulate(asc: &[&Entry], archive_len: u64, cluster: u64, journal_bytes: u64, comment_len: u64, keep: &HashSet<String>, l: &Limits) -> Sim {
+pub fn simulate(asc: &[&Entry], archive_len: u64, cluster: u64, journal_bytes: u64, comment_len: u64, keep: &HashSet<String>, l: &Limits, frames: &std::collections::HashMap<u64, u64>) -> Sim {
     let round = |n: u64| if n == 0 { 0 } else { n.div_ceil(cluster) * cluster };
     let mut raw_before = vec![0u64];
     for e in asc {
@@ -152,10 +157,40 @@ pub fn simulate(asc: &[&Entry], archive_len: u64, cluster: u64, journal_bytes: u
     let (mut written, mut freed, mut len, mut out) = (journal_bytes as i128, 0i128, archive_len as i128, 0u64);
     let mut peak = written;
     let mut peak_entry = None;
-    let (mut span, mut n, mut seals) = (0u64, 0usize, 0u64);
+    let (mut span, mut n, mut seals, mut streamed) = (0u64, 0usize, 0u64, 0usize);
+    let seal_at = |k: usize, len: &mut i128, freed: &mut i128, holes: i128| {
+        let cut = if k == 0 { 0 } else { asc[k].lho };
+        let new_len = (cut + tail_length(raw_before[k], k as u64, cut, comment_len)) as i128;
+        *freed += *len - new_len - holes;
+        *len = new_len;
+    };
     for k in (0..asc.len()).rev() {
         let e = asc[k];
         let size = if e.is_dir { 0 } else { round(e.size) };
+        let frame = frames.get(&e.lho).copied();
+        let big = frame.is_some_and(|f| crate::stream::need(e, f) < e.size) && !keep.contains(&e.name);
+        if big {
+            let frame = frame.unwrap_or(0);
+            if n > 0 {
+                seal_at(k + 1, &mut len, &mut freed, 0);
+                span = 0;
+                n = 0;
+                seals += 1;
+            }
+            let during = written - freed + round(crate::stream::need(e, frame)) as i128;
+            if during > peak {
+                peak = during;
+                peak_entry = Some((e.name.clone(), e.size));
+            }
+            let holes = e.packed.saturating_sub(crate::stream::chunk()) as i128;
+            written += size as i128;
+            freed += holes;
+            out += size;
+            seal_at(k, &mut len, &mut freed, holes);
+            seals += 1;
+            streamed += 1;
+            continue;
+        }
         written += size as i128 + if keep.contains(&e.name) { round(e.span_end - e.lho) as i128 } else { 0 };
         out += size;
         if written - freed > peak {
@@ -165,16 +200,13 @@ pub fn simulate(asc: &[&Entry], archive_len: u64, cluster: u64, journal_bytes: u
         span += e.span_end - e.lho;
         n += 1;
         if k == 0 || should_seal(span, n, l) {
-            let cut = if k == 0 { 0 } else { e.lho };
-            let new_len = (cut + tail_length(raw_before[k], k as u64, cut, comment_len)) as i128;
-            freed += len - new_len;
-            len = new_len;
+            seal_at(k, &mut len, &mut freed, 0);
             span = 0;
             n = 0;
             seals += 1;
         }
     }
-    Sim { peak: peak.max(0) as u64, peak_entry, out, seals }
+    Sim { peak: peak.max(0) as u64, peak_entry, out, seals, streamed }
 }
 
 struct Overlay<'a> {
@@ -285,7 +317,23 @@ pub fn inspect(archive: &Path, out: &Path, keep_specs: &[String]) -> Result<Repo
     asc.sort_by_key(|e| e.lho);
     let journal_bytes = if running.is_some() { 0 } else { size - index.cd_off + 3 * vol.cluster };
     let keep_set: HashSet<String> = keep_names.iter().cloned().collect();
-    let sim = simulate(&asc, size, vol.cluster, journal_bytes, index.comment.len() as u64, &keep_set, &limits());
+    let mut frames = std::collections::HashMap::new();
+    let mut sim = simulate(&asc, size, vol.cluster, journal_bytes, index.comment.len() as u64, &keep_set, &limits(), &frames);
+    if same && crate::stream::volume_can_free(&archive) {
+        let mut big: Vec<&Entry> = index.entries.iter().filter(|e| crate::stream::streamable(e) && !keep_set.contains(&e.name) && e.size > 2 * crate::stream::chunk()).collect();
+        big.sort_by(|a, b| b.size.cmp(&a.size));
+        for e in big {
+            if sim.peak + margin() <= vol.free {
+                break;
+            }
+            let fr = crate::stream::largest_frame(&f, e).unwrap_or(e.packed);
+            frames.insert(e.lho, fr);
+            sim = simulate(&asc, size, vol.cluster, journal_bytes, index.comment.len() as u64, &keep_set, &limits(), &frames);
+            if crate::stream::need(e, fr) >= e.size && e.size + margin() > vol.free {
+                break;
+            }
+        }
+    }
     let need = if same { sim.peak } else { sim.out + journal_bytes };
     let total_u = index.entries.iter().map(|e| e.size).sum();
     let kept: Vec<&Entry> = index.entries.iter().filter(|e| keep_set.contains(&e.name)).collect();
@@ -301,7 +349,7 @@ pub fn inspect(archive: &Path, out: &Path, keep_specs: &[String]) -> Result<Repo
         same,
         need,
         total_u,
-        fits: vol.free >= need + MARGIN,
+        fits: vol.free >= need + margin(),
         free_after,
         keep_count: kept.len(),
         keep_bytes,
@@ -363,7 +411,7 @@ pub fn format_plan(r: &Report) -> String {
     l.push(String::new());
     l.push(format!("Free space on the output drive: {}", human_bytes(r.free)));
     l.push(row("normal extraction needs", human_bytes(r.total_u), if r.free >= r.total_u { "fits" } else { "does not fit" }));
-    let spare = format!("does not fit (it keeps {} spare)", human_bytes(MARGIN));
+    let spare = format!("does not fit (it keeps {} spare)", human_bytes(margin()));
     l.push(row("S-Zip needs at peak", human_bytes(r.need), if r.fits { "fits" } else { &spare }));
     if let (true, Some((name, size))) = (r.same, &r.sim.peak_entry) {
         l.push(format!("  (peak while writing {name}, {})", human_bytes(*size)));

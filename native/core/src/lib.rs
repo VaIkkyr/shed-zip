@@ -15,6 +15,7 @@ pub mod plan;
 pub mod rar;
 pub mod sets;
 pub mod sevenz;
+pub mod stream;
 pub mod wintime;
 pub mod zipwrite;
 

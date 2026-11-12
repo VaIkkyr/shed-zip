@@ -6,6 +6,7 @@ use crate::index::{local_data_start, read_at, set_spans, Entry};
 use crate::journal::{self, Loaded, Meta, Paths, Phase, ProgressWriter, State};
 use crate::names::{windows_parts, PART_SUFFIX};
 use crate::plan::{self, keep_path, limits, resolve_keep, should_seal, Report};
+use crate::stream;
 use crate::wintime::system_time;
 use crate::zipwrite::{build_tail, with_offset};
 use crate::{err, human_bytes, Error};
@@ -17,7 +18,9 @@ use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-const ENTRY_MARGIN: u64 = 256 << 20;
+fn entry_margin() -> u64 {
+    std::env::var("SHEDZIP_TEST_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(256 << 20)
+}
 
 pub enum Fail<R = Report> {
     Refused { msg: String, report: Option<Box<R>> },
@@ -192,14 +195,59 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options) -> Res
     let mut out_bytes: u64 = entries.iter().filter(|e| e.lho >= cut_at).map(|e| e.size).sum();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads.max(1)).build().map_err(|e| err(e.to_string()))?;
     let stop = o.stop;
+    let mark_path = jp.dir.join(stream::MARK_FILE);
+    let can_free = stream::volume_can_free(archive);
+    let mut sparse = false;
     let mut i = 0;
     while i < todo.len() {
         if stop.load(Relaxed) {
             return Err(Fail::Stopped { msg: String::new(), done: done_count(cut_at), total });
         }
         let free = fsx::volume(out).free;
+        let e0 = todo[i];
+        let marked = stream::load_mark(&mark_path).is_some_and(|m| m.lho == e0.lho);
+        if marked || (can_free && stream::streamable(e0) && !keep.contains(&e0.name) && e0.size + entry_margin() > free) {
+            if !marked && stream::need(e0, 0) + entry_margin() > free {
+                let msg = format!("not enough free space for \"{}\": even freed as it is written it needs {}, and {} is free", e0.name, human_bytes(stream::need(e0, 0) + entry_margin()), human_bytes(free));
+                return Err(Fail::Stopped { msg, done: done_count(cut_at), total });
+            }
+            if !sparse {
+                stream::make_sparse(&fh)?;
+                sparse = true;
+            }
+            observe_archive(archive);
+            let target = target_path(out, e0)?;
+            let part = part_path(&target);
+            let base = out_bytes;
+            let done_now = done_count(cut_at);
+            let free_now = || fsx::volume(out).free;
+            let on_bytes = |n: u64| {
+                (o.on_progress)(&Status { done: done_now, total, out_bytes: base + n, total_out, archive_len: 0, free: 0, name: &e0.name });
+            };
+            let big = stream::Big { archive: &fh, entry: e0, target: &target, part: &part, mark_path: &mark_path, stop, free: &free_now, margin: entry_margin(), on_bytes: &on_bytes };
+            if let Err(x) = stream::extract_big(&big) {
+                if stop.load(Relaxed) {
+                    return Err(Fail::Stopped { msg: String::new(), done: done_count(cut_at), total });
+                }
+                return Err(Fail::Failed { msg: x.0, done: Some((done_count(cut_at), total)), interrupted: false });
+            }
+            out_bytes += e0.size;
+            let x = if entries.iter().any(|e| e.lho < e0.lho) { e0.lho } else { 0 };
+            progress.write(Phase::Cutting, x)?;
+            let cut = seal(&fh, x, remaining(x), &comment).and_then(|_| progress.write(Phase::Sealed, x));
+            if let Err(e) = cut {
+                return Err(Fail::Failed { msg: e.0, done: Some((done_count(cut_at), total)), interrupted: true });
+            }
+            cut_at = x;
+            fh = reopen(fh, archive)?;
+            remove_retry(&mark_path)?;
+            crash_point("stream-sealed", None);
+            (o.on_progress)(&Status { done: done_count(cut_at), total, out_bytes, total_out, archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0), free: fsx::volume(out).free, name: &e0.name });
+            i += 1;
+            continue;
+        }
         let mut batch: Vec<&Entry> = Vec::new();
-        let (mut span, mut need) = (0u64, ENTRY_MARGIN);
+        let (mut span, mut need) = (0u64, entry_margin());
         while i + batch.len() < todo.len() {
             let e = todo[i + batch.len()];
             let add = if e.is_dir { 0 } else { e.size } + if keep.contains(&e.name) { e.span_end - e.lho } else { 0 };
@@ -208,8 +256,8 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options) -> Res
                     let msg = format!(
                         "not enough free space for \"{}\": it needs {} with {} spare, and {} is free",
                         e.name,
-                        human_bytes(add + ENTRY_MARGIN),
-                        human_bytes(ENTRY_MARGIN),
+                        human_bytes(add + entry_margin()),
+                        human_bytes(entry_margin()),
                         human_bytes(free)
                     );
                     return Err(Fail::Stopped { msg, done: done_count(cut_at), total });
