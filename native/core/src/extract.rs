@@ -121,14 +121,16 @@ pub fn test(archive: &Path, o: &Opened, threads: usize, progress: &Progress, sto
 }
 
 pub(crate) fn create_file(path: &Path) -> std::io::Result<File> {
+    create_with(path, 0x4000_0000, 0x80)
+}
+
+pub(crate) fn create_with(path: &Path, access: u32, flags: u32) -> std::io::Result<File> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::CreateFileW;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const CREATE_ALWAYS: u32 = 2;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
     let full = std::path::absolute(path)?;
     let mut wide: Vec<u16> = full.as_os_str().encode_wide().collect();
     if wide.len() >= 248 && !full.as_os_str().to_string_lossy().starts_with(r"\\?\") {
@@ -136,7 +138,7 @@ pub(crate) fn create_file(path: &Path) -> std::io::Result<File> {
     }
     wide.push(0);
     unsafe {
-        let h = CreateFileW(wide.as_ptr(), GENERIC_WRITE, FILE_SHARE_READ, std::ptr::null(), CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut());
+        let h = CreateFileW(wide.as_ptr(), access, FILE_SHARE_READ, std::ptr::null(), CREATE_ALWAYS, flags, std::ptr::null_mut());
         if h == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error());
         }

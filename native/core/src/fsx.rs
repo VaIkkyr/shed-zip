@@ -168,3 +168,86 @@ pub fn flush_no_sync(f: &File) -> io::Result<()> {
     let r = unsafe { NtFlushBuffersFileEx(f.as_raw_handle() as isize, FLUSH_FLAGS_NO_SYNC, std::ptr::null_mut(), 0, &mut io) };
     if r < 0 { f.sync_all() } else { Ok(()) }
 }
+static GUARD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const GUARD_ACCESS: u32 = 0x4000_0000 | 0x0001_0000;
+const GUARD_FLAGS: u32 = 0x80 | 0x0400_0000;
+
+fn keep_on_close(f: &File) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfoEx, SetFileInformationByHandle};
+    let flags: u32 = 0x8;
+    let ok = unsafe { SetFileInformationByHandle(f.as_raw_handle() as _, FileDispositionInfoEx, &flags as *const u32 as *const _, 4) };
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+fn guard_works(dir: &Path) -> bool {
+    let probe = dir.join(format!(".shedzip-probe-{}", std::process::id()));
+    let Ok(f) = crate::extract::create_with(&probe, GUARD_ACCESS, GUARD_FLAGS) else { return false };
+    let kept = keep_on_close(&f).is_ok();
+    drop(f);
+    let there = probe.exists();
+    let _ = fs::remove_file(&probe);
+    kept && there
+}
+
+fn guarded(dir: Option<&Path>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if std::env::var_os("SHEDZIP_TEST_NO_GUARD").is_some() {
+        return false;
+    }
+    if GUARD.load(Relaxed) == 0 {
+        let _one = PROBE.lock().unwrap_or_else(|p| p.into_inner());
+        if GUARD.load(Relaxed) == 0 {
+            GUARD.store(if dir.is_some_and(guard_works) { 1 } else { 2 }, Relaxed);
+        }
+    }
+    GUARD.load(Relaxed) == 1
+}
+
+pub enum Out {
+    Guarded(File),
+    Part(File, PathBuf),
+}
+
+impl Out {
+    pub fn create(target: &Path, part: &Path) -> io::Result<Out> {
+        if guarded(target.parent()) {
+            return Ok(Out::Guarded(crate::extract::create_with(target, GUARD_ACCESS, GUARD_FLAGS)?));
+        }
+        Ok(Out::Part(crate::extract::create_file(part)?, part.to_path_buf()))
+    }
+
+    pub fn file(&mut self) -> &mut File {
+        match self {
+            Out::Guarded(f) | Out::Part(f, _) => f,
+        }
+    }
+
+    pub fn finish(self, target: &Path) -> io::Result<()> {
+        match self {
+            Out::Guarded(f) => keep_on_close(&f),
+            Out::Part(f, part) => {
+                drop(f);
+                rename_retry(&part, target)
+            }
+        }
+    }
+
+    pub fn abandon(self) {
+        if let Out::Part(f, part) = self {
+            drop(f);
+            let _ = fs::remove_file(part);
+        }
+    }
+}
+
+pub fn make_dirs<'a>(dirs: impl Iterator<Item = &'a Path>) -> io::Result<()> {
+    let mut set = std::collections::BTreeSet::new();
+    for d in dirs {
+        set.insert(d.to_path_buf());
+    }
+    for d in &set {
+        fs::create_dir_all(d)?;
+    }
+    Ok(())
+}

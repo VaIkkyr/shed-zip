@@ -1,6 +1,5 @@
 use crate::crash::{crash_point, observe_archive};
 use crate::decode::{decode_to, Scratch};
-use crate::extract::create_file;
 use crate::fsx::{self, fsync_path, remove_retry, rename_retry, write_all_at};
 use crate::index::{local_data_start, read_at, set_spans, Entry};
 use crate::journal::{self, Loaded, Meta, Paths, Phase, ProgressWriter, State};
@@ -84,6 +83,7 @@ pub fn extract(archive: &Path, out: &Path, o: &Options) -> Result<Done, Fail> {
         Loaded::None => None,
         Loaded::State(s) => Some(s),
     };
+    let resumed = state.is_some();
     let state = match state {
         Some(s) => {
             if !o.keep.is_empty() {
@@ -120,7 +120,7 @@ pub fn extract(archive: &Path, out: &Path, o: &Options) -> Result<Done, Fail> {
             journal::create(&jp, &archive, &report.index, &report.keep_names)?
         }
     };
-    run(&archive, &out, &jp, state, o)
+    run(&archive, &out, &jp, state, o, resumed)
 }
 
 enum Res {
@@ -129,7 +129,7 @@ enum Res {
     Err(Error),
 }
 
-fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options) -> Result<Done, Fail> {
+fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options, resumed: bool) -> Result<Done, Fail> {
     let State { meta, index_bytes, mut entries, progress: last } = state;
     let comment = journal::hex_decode(&meta.comment);
     set_spans(&mut entries, meta.cd_off);
@@ -194,6 +194,16 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options) -> Res
 
     let mut todo: Vec<&Entry> = entries.iter().filter(|e| e.lho < cut_at).collect();
     todo.sort_by(|a, b| b.lho.cmp(&a.lho));
+    let dirs: Vec<PathBuf> = todo.iter().filter_map(|e| target_path(out, e).ok().and_then(|t| if e.is_dir { Some(t) } else { t.parent().map(Path::to_path_buf) })).collect();
+    fsx::make_dirs(dirs.iter().map(|p| p.as_path()))?;
+    if resumed {
+        let marked = stream::load_mark(&jp.dir.join(stream::MARK_FILE)).map(|m| m.lho);
+        for e in todo.iter().filter(|e| !e.is_dir && Some(e.lho) != marked) {
+            if let Ok(t) = target_path(out, e) {
+                let _ = fs::remove_file(part_path(&t));
+            }
+        }
+    }
     let mut out_bytes: u64 = entries.iter().filter(|e| e.lho >= cut_at).map(|e| e.size).sum();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads.max(1)).build().map_err(|e| err(e.to_string()))?;
     let stop = o.stop;
@@ -430,34 +440,40 @@ fn extract_one(f: &File, s: &mut Scratch, e: &Entry, out: &Path) -> Result<(), E
         fs::create_dir_all(&target)?;
         return Ok(());
     }
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let part = part_path(&target);
     let mut entry = e.clone();
     entry.data_start = ds;
-    let mut w = prof::time(prof::CREATE, || create_file(&part))?;
+    let mut out_f = match prof::time(prof::CREATE, || fsx::Out::create(&target, &part)) {
+        Ok(o) => o,
+        Err(x) if x.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            prof::time(prof::CREATE, || fsx::Out::create(&target, &part))?
+        }
+        Err(x) => return Err(x.into()),
+    };
     let written = (|| -> Result<(), Error> {
+        let w = out_f.file();
         if crate::decode::splits_into_frames(f, &entry) {
-            prof::time(prof::DECODE, || crate::decode::decode_frames_to(f, &entry, &w, &|| crash_point("frames-written", None)))?;
+            prof::time(prof::DECODE, || crate::decode::decode_frames_to(f, &entry, w, &|| crash_point("frames-written", None)))?;
         } else {
-            let mut fw = FirstWrite { inner: &mut w, fired: false };
+            let mut fw = FirstWrite { inner: w, fired: false };
             prof::time(prof::DECODE, || decode_to(f, &entry, &mut fw, s))?;
         }
         if let Some(t) = system_time(e.mtime) {
             w.set_times(FileTimes::new().set_modified(t))?;
         }
-        prof::time(prof::FLUSH, || fsx::flush_no_sync(&w))?;
+        prof::time(prof::FLUSH, || fsx::flush_no_sync(w))?;
         Ok(())
     })();
-    drop(w);
     if let Err(x) = written {
-        let _ = fs::remove_file(&part);
+        out_f.abandon();
         return Err(x);
     }
     crash_point("written", None);
-    prof::time(prof::RENAME, || rename_retry(&part, &target))?;
-    crash_point("renamed", None);
+    prof::time(prof::RENAME, || out_f.finish(&target))?;
+    crash_point("kept", None);
     Ok(())
 }
 
