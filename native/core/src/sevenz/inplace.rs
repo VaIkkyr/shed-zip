@@ -650,12 +650,12 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, opt: &Options<Plan>
         swap_in_keep(archive, &kp)?;
         drop(progress);
         fs::remove_dir_all(&jp.dir)?;
-        return Ok(Done { total, out_bytes: total_out, kept: keep.len(), lost: Vec::new() });
+        return Ok(Done { total, out_bytes: total_out, kept: keep.len() });
     }
     if !archive.exists() {
         if phase == Phase::Sealed && blocks_left(&st, cut_at) == 0 && !any_kept {
             finish(archive, jp, progress)?;
-            return Ok(Done { total, out_bytes: total_out, kept: 0, lost: Vec::new() });
+            return Ok(Done { total, out_bytes: total_out, kept: 0 });
         }
         return Err(err("the archive is missing, but the journal says some of its files are still in it").into());
     }
@@ -793,9 +793,9 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, opt: &Options<Plan>
         swap_in_keep(archive, &kp)?;
         drop(progress);
         fs::remove_dir_all(&jp.dir)?;
-        return Ok(Done { total, out_bytes, kept: items.len(), lost: Vec::new() });
+        return Ok(Done { total, out_bytes, kept: items.len() });
     }    finish(archive, jp, progress)?;
-    Ok(Done { total, out_bytes, kept: 0, lost: Vec::new() })
+    Ok(Done { total, out_bytes, kept: 0 })
 }
 
 fn finish(archive: &Path, jp: &Paths, progress: ProgressWriter) -> std::result::Result<(), Fail<Plan>> {

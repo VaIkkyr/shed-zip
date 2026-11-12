@@ -4,12 +4,13 @@ use crate::extract::create_file;
 use crate::fsx::{fsync_path, rename_retry, write_durable};
 use crate::index::Entry;
 use crate::wintime::system_time;
+use crate::zblock::{self, BlockHeader, Blocks, FrameHeader};
 use crate::{err, human_bytes, Error};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
 use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA};
@@ -23,16 +24,25 @@ pub fn chunk() -> u64 {
     std::env::var("SHEDZIP_TEST_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n: &u64| n > 0).unwrap_or(1 << 30)
 }
 
-fn release_below(margin: u64) -> u64 {
-    std::env::var("SHEDZIP_TEST_RELEASE_BELOW").ok().and_then(|v| v.parse().ok()).unwrap_or(margin + 2 * chunk())
-}
-
 pub fn streamable(e: &Entry) -> bool {
     !e.is_dir && matches!(e.method, STORED | ZSTD)
 }
 
-pub fn need(e: &Entry, largest_frame: u64) -> u64 {
-    e.size.saturating_sub(e.packed) + chunk() + largest_frame
+pub fn need(e: &Entry, held: u64) -> u64 {
+    e.size.saturating_sub(e.packed) + chunk() + held
+}
+
+pub fn held_back(f: &File, e: &Entry) -> io::Result<u64> {
+    if e.method == STORED {
+        return Ok(0);
+    }
+    let ds = crate::index::local_data_start(f, e).map_err(|x| io::Error::other(x.0))?;
+    let mut head = vec![0u8; 18.min(e.packed as usize)];
+    read_full(f, &mut head, ds)?;
+    match zblock::frame_header(&head) {
+        Some(h) if zblock::available() && !h.dict && h.window <= zblock::MAX_WINDOW => Ok(h.window),
+        _ => largest_frame(f, e),
+    }
 }
 
 pub fn largest_frame(f: &File, e: &Entry) -> io::Result<u64> {
@@ -57,12 +67,12 @@ pub fn largest_frame(f: &File, e: &Entry) -> io::Result<u64> {
         let start = pos;
         let i = at(pos, 4, &mut buf)?;
         let magic = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
-        if magic & 0xFFFF_FFF0 == 0x184D_2A50 {
+        if zblock::is_skippable(magic) {
             let i = at(pos + 4, 4, &mut buf)?;
             pos += 8 + u32::from_le_bytes(buf[i..i + 4].try_into().unwrap()) as u64;
             continue;
         }
-        if magic != 0xFD2F_B528 {
+        if magic != zblock::MAGIC {
             return Ok(e.packed);
         }
         let i = at(pos + 4, 1, &mut buf)?;
@@ -118,29 +128,73 @@ fn release(f: &File, from: u64, to: u64) -> io::Result<()> {
     f.sync_all()
 }
 
+#[derive(Clone)]
 pub struct Mark {
     pub lho: u64,
     pub data_start: u64,
     pub read: u64,
     pub written: u64,
-    pub mid: bool,
+    pub paused: bool,
 }
 
 pub fn load_mark(path: &Path) -> Option<Mark> {
     let t = fs::read_to_string(path).ok()?;
     let v: Vec<u64> = t.split_whitespace().filter_map(|x| x.parse().ok()).collect();
     match v.as_slice() {
-        [lho, ds, r, w] => Some(Mark { lho: *lho, data_start: *ds, read: *r, written: *w, mid: false }),
-        [lho, ds, r, w, m] => Some(Mark { lho: *lho, data_start: *ds, read: *r, written: *w, mid: *m == 1 }),
+        [lho, ds, r, w, p] => Some(Mark { lho: *lho, data_start: *ds, read: *r, written: *w, paused: *p == 2 }),
         _ => None,
     }
 }
 
 fn save_mark(path: &Path, m: &Mark) -> io::Result<()> {
     let tmp = path.with_extension("new");
-    write_durable(&tmp, format!("{} {} {} {} {}\n", m.lho, m.data_start, m.read, m.written, m.mid as u8).as_bytes())?;
+    write_durable(&tmp, format!("{} {} {} {} {}\n", m.lho, m.data_start, m.read, m.written, if m.paused { 2 } else { 0 }).as_bytes())?;
     rename_retry(&tmp, path)?;
     fsync_path(path)
+}
+
+struct Paused {
+    window: u64,
+    checksum: bool,
+    state: Vec<u8>,
+}
+
+fn state_path(mark_path: &Path, read: u64) -> PathBuf {
+    mark_path.with_file_name(format!("stream-state-{read}.bin"))
+}
+
+fn drop_states(mark_path: &Path, keep: Option<u64>) {
+    let Some(dir) = mark_path.parent() else { return };
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let keep = keep.map(|r| format!("stream-state-{r}.bin"));
+    for x in rd.flatten() {
+        let n = x.file_name().to_string_lossy().into_owned();
+        if n.starts_with("stream-state-") && Some(&n) != keep.as_ref() {
+            let _ = fs::remove_file(x.path());
+        }
+    }
+}
+
+fn save_state(path: &Path, m: &Mark, p: &Paused) -> io::Result<()> {
+    let mut b = Vec::with_capacity(40 + p.state.len());
+    for v in [m.lho, m.read, m.written, p.window] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.push(p.checksum as u8);
+    b.extend_from_slice(&p.state);
+    let tmp = path.with_extension("new");
+    write_durable(&tmp, &b)?;
+    rename_retry(&tmp, path)?;
+    fsync_path(path)
+}
+
+fn load_state(path: &Path, m: &Mark) -> Result<Paused, Error> {
+    let b = fs::read(path).map_err(|x| err(format!("the saved decoder state is missing ({x})")))?;
+    let num = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+    if b.len() != 33 + zblock::state_size() || num(0) != m.lho || num(1) != m.read || num(2) != m.written {
+        return Err(err("the saved decoder state does not match the run's record"));
+    }
+    Ok(Paused { window: num(3), checksum: b[32] == 1, state: b[33..].to_vec() })
 }
 
 fn crc_prefix(f: &File, len: u64) -> io::Result<crc32fast::Hasher> {
@@ -171,6 +225,30 @@ fn read_full(f: &File, buf: &mut [u8], pos: u64) -> io::Result<()> {
     Ok(())
 }
 
+struct Input<'a> {
+    f: &'a File,
+    base: u64,
+    end: u64,
+    buf: Vec<u8>,
+    start: u64,
+    len: usize,
+}
+
+impl Input<'_> {
+    fn get(&mut self, pos: u64, n: usize) -> Result<&[u8], Error> {
+        if pos + n as u64 > self.end {
+            return Err(err("the compressed data runs past the end of the entry (damaged archive)"));
+        }
+        if pos < self.start || pos + n as u64 > self.start + self.len as u64 {
+            self.start = pos;
+            self.len = (self.buf.len() as u64).min(self.end - pos) as usize;
+            read_full(self.f, &mut self.buf[..self.len], self.base + pos)?;
+        }
+        let at = (pos - self.start) as usize;
+        Ok(&self.buf[at..at + n])
+    }
+}
+
 pub struct Big<'a> {
     pub archive: &'a File,
     pub entry: &'a Entry,
@@ -181,7 +259,6 @@ pub struct Big<'a> {
     pub free: &'a dyn Fn() -> u64,
     pub margin: u64,
     pub on_bytes: &'a dyn Fn(u64),
-    pub solid_ok: bool,
 }
 
 struct Run<'a, 'b> {
@@ -191,6 +268,7 @@ struct Run<'a, 'b> {
     mark: Mark,
     written: u64,
     chunk: u64,
+    checked: std::cell::Cell<Option<u64>>,
 }
 
 impl Run<'_, '_> {
@@ -205,49 +283,48 @@ impl Run<'_, '_> {
         Ok(())
     }
 
-    fn boundary(&mut self, read: u64, mid: bool) -> Result<(), Error> {
-        if read < self.mark.read + self.chunk {
-            return Ok(());
-        }
-        if mid && !self.mark.mid && (self.b.free)() >= release_below(self.b.margin) {
-            return Ok(());
-        }
+    fn due(&self, read: u64) -> bool {
+        read >= self.mark.read + self.chunk
+    }
+
+    fn checkpoint(&mut self, read: u64, paused: Option<&Paused>) -> Result<(), Error> {
         self.out.sync_all()?;
         crash_point("stream-synced", None);
-        self.mark.read = read;
-        self.mark.written = self.written;
-        self.mark.mid = mid;
-        save_mark(self.b.mark_path, &self.mark)?;
+        let mut m = self.mark.clone();
+        m.read = read;
+        m.written = self.written;
+        m.paused = paused.is_some();
+        if let Some(p) = paused {
+            save_state(&state_path(self.b.mark_path, read), &m, p)?;
+            crash_point("stream-state-saved", None);
+        }
+        save_mark(self.b.mark_path, &m)?;
+        self.mark = m;
         crash_point("stream-marked", None);
+        drop_states(self.b.mark_path, if self.mark.paused { Some(read) } else { None });
         release(self.b.archive, self.mark.data_start, self.mark.data_start + read)?;
         crash_point("stream-released", None);
         Ok(())
     }
 
-    fn guard(&self, since_mark: u64) -> Result<(), Error> {
+    fn guard(&self) -> Result<(), Error> {
         if self.b.stop.load(Relaxed) {
             return Err(err("stopped"));
         }
+        if self.checked.get().is_some_and(|at| self.written < at + (8 << 20)) {
+            return Ok(());
+        }
+        self.checked.set(Some(self.written));
         let free = (self.b.free)();
-        if free < self.b.margin && since_mark > 0 {
-            return Err(err(format!(
-                "not enough free space for \"{}\": it is one solid block from {} on, so its space could not be handed back as it was written ({} free)",
-                self.b.entry.name,
-                human_bytes(self.mark.read),
-                human_bytes(free)
-            )));
+        if free < self.b.margin && self.written > self.mark.written {
+            return Err(err(format!("not enough free space to go on with \"{}\" ({} free)", self.b.entry.name, human_bytes(free))));
         }
         Ok(())
     }
 }
 
-pub fn extract_big(b: &Big) -> Result<bool, Error> {
-    let done = fs::metadata(b.target).map(|m| m.is_file() && m.len() == b.entry.size).unwrap_or(false) && crate::inplace::crc_of_file(b.target).ok() == Some(b.entry.crc);
-    if !done && load_mark(b.mark_path).is_some_and(|m| m.lho == b.entry.lho && m.mid && m.read > 0) {
-        fs::remove_file(b.part).or_else(|x| if x.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(x) })?;
-        return Ok(true);
-    }
-    let r = extract_big_inner(b).map(|_| false);
+pub fn extract_big(b: &Big) -> Result<(), Error> {
+    let r = extract_big_inner(b);
     if r.is_err() && load_mark(b.mark_path).is_some_and(|m| m.lho == b.entry.lho && m.read == 0) {
         let _ = fs::remove_file(b.part);
         let _ = fs::remove_file(b.mark_path);
@@ -279,72 +356,18 @@ fn extract_big_inner(b: &Big) -> Result<(), Error> {
             let out = create_file(b.part)?;
             drop(out);
             let out = OpenOptions::new().read(true).write(true).open(b.part)?;
-            let m = Mark { lho: e.lho, data_start: ds, read: 0, written: 0, mid: false };
+            let m = Mark { lho: e.lho, data_start: ds, read: 0, written: 0, paused: false };
             save_mark(b.mark_path, &m)?;
             (m, out, crc32fast::Hasher::new())
         }
     };
     let written = mark.written;
-    let mut r = Run { b, out, crc, mark, written, chunk: chunk() };
-    let start = r.mark.read;
-    let ds = r.mark.data_start;
-    let mut buf = vec![0u8; BUF];
+    let mut r = Run { b, out, crc, mark, written, chunk: chunk(), checked: std::cell::Cell::new(None) };
     match e.method {
-        STORED => {
-            let mut pos = start;
-            while pos < e.packed {
-                r.guard(pos - r.mark.read)?;
-                let n = BUF.min((e.packed - pos) as usize);
-                read_full(b.archive, &mut buf[..n], ds + pos)?;
-                r.emit(&buf[..n])?;
-                pos += n as u64;
-                r.boundary(pos, false)?;
-            }
-        }
-        ZSTD => {
-            use zstd::stream::raw::{Decoder, InBuffer, Operation, OutBuffer};
-            let mut d = Decoder::new()?;
-            d.set_parameter(zstd::stream::raw::DParameter::WindowLogMax(31))?;
-            let mut out_buf = vec![0u8; BUF];
-            let mut pos = start;
-            let (mut last, mut full) = (0usize, false);
-            while pos < e.packed {
-                r.guard(pos - r.mark.read)?;
-                let n = BUF.min((e.packed - pos) as usize);
-                read_full(b.archive, &mut buf[..n], ds + pos)?;
-                let mut inb = InBuffer::around(&buf[..n]);
-                while inb.pos() < n {
-                    let mut ob = OutBuffer::around(&mut out_buf[..]);
-                    last = d.run(&mut inb, &mut ob).map_err(|x| err(format!("\"{}\" is damaged ({x})", e.name)))?;
-                    let made = ob.pos();
-                    full = made == out_buf.len();
-                    if made > 0 {
-                        r.emit(&out_buf[..made])?;
-                    }
-                    if last == 0 && !full {
-                        r.boundary(pos + inb.pos() as u64, false)?;
-                    } else if b.solid_ok && last != 0 {
-                        r.boundary(pos + inb.pos() as u64, true)?;
-                    }
-                }
-                pos += n as u64;
-            }
-            while last != 0 && full {
-                let mut ob = OutBuffer::around(&mut out_buf[..]);
-                let mut empty = InBuffer::around(&[]);
-                last = d.run(&mut empty, &mut ob).map_err(|x| err(format!("\"{}\" is damaged ({x})", e.name)))?;
-                let made = ob.pos();
-                full = made == out_buf.len();
-                if made > 0 {
-                    r.emit(&out_buf[..made])?;
-                }
-            }
-            if last != 0 {
-                return Err(err(format!("\"{}\" is damaged (the compressed data ends early)", e.name)));
-            }
-        }
-        m => return Err(err(format!("\"{}\" is compressed with method {m}, which cannot be freed as it is written", e.name))),
-    }
+        STORED => stored(&mut r),
+        ZSTD => zstd_blocks(&mut r),
+        m => Err(err(format!("\"{}\" is compressed with method {m}, which cannot be freed as it is written", e.name))),
+    }?;
     if r.written != e.size {
         return Err(err(format!("\"{}\" came out {} bytes, the archive says {} (damaged archive)", e.name, r.written, e.size)));
     }
@@ -358,6 +381,134 @@ fn extract_big_inner(b: &Big) -> Result<(), Error> {
     drop(r);
     rename_retry(b.part, b.target)?;
     fsync_path(b.target)?;
+    drop_states(b.mark_path, None);
     crash_point("stream-renamed", None);
+    Ok(())
+}
+
+fn stored(r: &mut Run) -> Result<(), Error> {
+    let e = r.b.entry;
+    let ds = r.mark.data_start;
+    let mut buf = vec![0u8; BUF];
+    let mut pos = r.mark.read;
+    while pos < e.packed {
+        r.guard()?;
+        let n = BUF.min((e.packed - pos) as usize);
+        read_full(r.b.archive, &mut buf[..n], ds + pos)?;
+        r.emit(&buf[..n])?;
+        pos += n as u64;
+        if r.due(pos) {
+            r.checkpoint(pos, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn history(out: &File, written: u64, window: u64) -> io::Result<Vec<u8>> {
+    let h = written.min(window);
+    let mut v = vec![0u8; h as usize];
+    read_full(out, &mut v, written - h)?;
+    Ok(v)
+}
+
+fn zstd_blocks(r: &mut Run) -> Result<(), Error> {
+    let e = r.b.entry;
+    let damaged = |x: Error| err(format!("\"{}\" is damaged ({})", e.name, x.0));
+    let mut input = Input { f: r.b.archive, base: r.mark.data_start, end: e.packed, buf: vec![0u8; BUF], start: 0, len: 0 };
+    let mut pos = r.mark.read;
+    let mut frame: Option<(Blocks, u64, bool)> = None;
+    if r.mark.paused {
+        let p = load_state(&state_path(r.b.mark_path, r.mark.read), &r.mark)?;
+        let hist = history(&r.out, r.written, p.window)?;
+        frame = Some((Blocks::restore(p.window, &p.state, &hist)?, p.window, p.checksum));
+    }
+    while pos < e.packed || frame.is_some() {
+        r.guard()?;
+        let Some((dec, window, checksum)) = frame.as_mut() else {
+            if r.due(pos) {
+                r.checkpoint(pos, None)?;
+            }
+            let magic = u32::from_le_bytes(input.get(pos, 4)?.try_into().unwrap());
+            if zblock::is_skippable(magic) {
+                let len = u32::from_le_bytes(input.get(pos + 4, 4)?.try_into().unwrap()) as u64;
+                pos += 8 + len;
+                continue;
+            }
+            let head = input.get(pos, 18.min((e.packed - pos) as usize))?;
+            let Some(h) = zblock::frame_header(head) else { return Err(err(format!("\"{}\" is damaged (a zstd frame header is missing)", e.name))) };
+            if !zblock::available() || h.dict || h.window > zblock::MAX_WINDOW {
+                return zstd_streaming(r, pos);
+            }
+            let FrameHeader { len, window, checksum, .. } = h;
+            let mut d = Blocks::new()?;
+            d.begin_frame(&h)?;
+            pos += len as u64;
+            frame = Some((d, window, checksum));
+            continue;
+        };
+        let bh = BlockHeader::read(input.get(pos, 3)?);
+        let content = input.get(pos + 3, bh.packed())?;
+        dec.block(&bh, content).map_err(damaged)?;
+        let produced = dec.take();
+        r.emit(produced)?;
+        pos += 3 + bh.packed() as u64;
+        if bh.last {
+            if *checksum {
+                pos += 4;
+            }
+            frame = None;
+            continue;
+        }
+        if r.due(pos) {
+            let p = Paused { window: *window, checksum: *checksum, state: dec.save() };
+            r.checkpoint(pos, Some(&p))?;
+        }
+    }
+    Ok(())
+}
+
+fn zstd_streaming(r: &mut Run, from: u64) -> Result<(), Error> {
+    use zstd::stream::raw::{Decoder, InBuffer, Operation, OutBuffer};
+    let e = r.b.entry;
+    let ds = r.mark.data_start;
+    let mut d = Decoder::new()?;
+    d.set_parameter(zstd::stream::raw::DParameter::WindowLogMax(31))?;
+    let mut buf = vec![0u8; BUF];
+    let mut out_buf = vec![0u8; BUF];
+    let mut pos = from;
+    let (mut last, mut full) = (0usize, false);
+    while pos < e.packed {
+        r.guard()?;
+        let n = BUF.min((e.packed - pos) as usize);
+        read_full(r.b.archive, &mut buf[..n], ds + pos)?;
+        let mut inb = InBuffer::around(&buf[..n]);
+        while inb.pos() < n {
+            let mut ob = OutBuffer::around(&mut out_buf[..]);
+            last = d.run(&mut inb, &mut ob).map_err(|x| err(format!("\"{}\" is damaged ({x})", e.name)))?;
+            let made = ob.pos();
+            full = made == out_buf.len();
+            if made > 0 {
+                r.emit(&out_buf[..made])?;
+            }
+            let at = pos + inb.pos() as u64;
+            if last == 0 && !full && r.due(at) {
+                r.checkpoint(at, None)?;
+            }
+        }
+        pos += n as u64;
+    }
+    while last != 0 && full {
+        let mut ob = OutBuffer::around(&mut out_buf[..]);
+        let mut empty = InBuffer::around(&[]);
+        last = d.run(&mut empty, &mut ob).map_err(|x| err(format!("\"{}\" is damaged ({x})", e.name)))?;
+        let made = ob.pos();
+        full = made == out_buf.len();
+        if made > 0 {
+            r.emit(&out_buf[..made])?;
+        }
+    }
+    if last != 0 {
+        return Err(err(format!("\"{}\" is damaged (the compressed data ends early)", e.name)));
+    }
     Ok(())
 }

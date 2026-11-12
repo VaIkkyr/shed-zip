@@ -3262,6 +3262,7 @@ name = "szip-core"
 version = "0.2.1"
 dependencies = [
  "bzip2",
+ "cc",
  "crc32fast",
  "flate2",
  "lzma-rust2",
@@ -3275,6 +3276,7 @@ dependencies = [
  "windows",
  "windows-sys 0.61.2",
  "zstd",
+ "zstd-sys",
 ]
 
 [[package]]
