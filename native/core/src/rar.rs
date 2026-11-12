@@ -450,12 +450,31 @@ fn journal(out: &Path) -> PathBuf {
     out.join(crate::names::JOURNAL_DIR).join("rar-parts.txt")
 }
 
-fn note(out: &Path, line: &str) -> Result<()> {
-    use std::io::Write;
-    let mut f = fs::OpenOptions::new().create(true).append(true).open(journal(out))?;
-    f.write_all(format!("{line}\n").as_bytes())?;
-    f.sync_all()?;
-    Ok(())
+struct Notes {
+    f: fs::File,
+    unsynced: Vec<PathBuf>,
+}
+
+impl Notes {
+    fn open(out: &Path) -> Result<Notes> {
+        Ok(Notes { f: fs::OpenOptions::new().create(true).append(true).open(journal(out))?, unsynced: Vec::new() })
+    }
+
+    fn line(&mut self, line: &str) -> Result<()> {
+        use std::io::Write;
+        self.f.write_all(format!("{line}\n").as_bytes())?;
+        Ok(())
+    }
+
+    fn durable(&mut self) -> Result<()> {
+        for p in self.unsynced.drain(..) {
+            let f = fs::OpenOptions::new().write(true).open(&p).map_err(|e| err(format!("{}: cannot reopen it to make it safe ({e})", p.display())))?;
+            crate::fsx::flush_no_sync(&f)?;
+        }
+        self.f.sync_all()?;
+        crate::crash::crash_point("rar-durable", None);
+        Ok(())
+    }
 }
 
 fn load(out: &Path) -> Result<Plan> {
@@ -584,23 +603,27 @@ pub fn extract_freeing(archive: &Path, out: &Path, pw: Option<&str>, progress: &
     let first_left = (0..plan.vols.len()).find(|v| !plan.gone.contains(v) && plan.vols[*v].exists());
     let mut report = FreeReport { files: 0, bytes: 0, deleted: 0, resumed };
     let mut pending: Vec<usize> = Vec::new();
-    let retire = |plan: &mut Plan, upto: usize, pending: &mut Vec<usize>, report: &mut FreeReport| -> Result<()> {
+    let mut notes = Notes::open(out)?;
+    let retire = |plan: &mut Plan, upto: usize, pending: &mut Vec<usize>, report: &mut FreeReport, notes: &mut Notes| -> Result<()> {
         for v in 0..upto.min(plan.vols.len()) {
             if !plan.gone.contains(&v) && !pending.contains(&v) {
                 pending.push(v);
             }
         }
+        if !pending.is_empty() {
+            notes.durable()?;
+        }
         let mut keep = Vec::new();
         for v in pending.drain(..) {
             match fs::remove_file(&plan.vols[v]) {
                 Ok(()) => {
-                    note(out, &format!("gone\t{v}"))?;
+                    notes.line(&format!("gone\t{v}"))?;
                     plan.gone.insert(v);
                     report.deleted += 1;
                     deleted(&plan.vols[v]);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    note(out, &format!("gone\t{v}"))?;
+                    notes.line(&format!("gone\t{v}"))?;
                     plan.gone.insert(v);
                 }
                 Err(_) => keep.push(v),
@@ -668,11 +691,12 @@ pub fn extract_freeing(archive: &Path, out: &Path, pw: Option<&str>, progress: &
                 report.files += 1;
                 report.bytes += e.size;
                 progress.files.fetch_add(1, Relaxed);
+                notes.unsynced.push(target.clone());
             }
-            note(out, &format!("done\t{}", e.name))?;
+            notes.line(&format!("done\t{}", e.name))?;
             plan.done.insert(e.name.clone());
             let next = plan.start.get(i + 1).copied().unwrap_or(plan.vols.len());
-            retire(&mut plan, next, &mut pending, &mut report)?;
+            retire(&mut plan, next, &mut pending, &mut report, &mut notes)?;
         }
         drop(h);
     }
@@ -681,7 +705,8 @@ pub fn extract_freeing(archive: &Path, out: &Path, pw: Option<&str>, progress: &
         return Err(err(format!("{} files were not extracted (a part is missing?), the first: {}", missing.len(), missing[0])));
     }
     let all = plan.vols.len();
-    retire(&mut plan, all, &mut pending, &mut report)?;
+    notes.durable()?;
+    retire(&mut plan, all, &mut pending, &mut report, &mut notes)?;
     if !pending.is_empty() {
         return Err(err(format!("everything is out, but {} parts could not be deleted (in use?): run again to finish", pending.len())));
     }
