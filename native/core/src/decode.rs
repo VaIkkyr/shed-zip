@@ -155,6 +155,130 @@ fn pump(e: &Entry, src: &mut dyn Read, out: &mut dyn Write, buf: &mut [u8]) -> R
     check(e, total, crc.finalize())
 }
 
+const SPLIT_MIN: u64 = 32 << 20;
+const SPLIT_WINDOW: usize = 256 << 20;
+const SPLIT_FRAME_MAX: u64 = 256 << 20;
+
+struct Piece {
+    at: usize,
+    len: usize,
+    out_at: u64,
+    size: usize,
+}
+
+fn content_size(h: &[u8]) -> Option<u64> {
+    let fhd = *h.get(4)?;
+    let single = (fhd >> 5) & 1 == 1;
+    let fcs_len = [if single { 1 } else { 0 }, 2, 4, 8][(fhd >> 6) as usize];
+    if fcs_len == 0 {
+        return None;
+    }
+    let at = 5 + if single { 0 } else { 1 } + [0usize, 1, 2, 4][(fhd & 3) as usize];
+    let f = h.get(at..at + fcs_len)?;
+    Some(match fcs_len {
+        1 => f[0] as u64,
+        2 => u16::from_le_bytes([f[0], f[1]]) as u64 + 256,
+        4 => u32::from_le_bytes(f.try_into().ok()?) as u64,
+        _ => u64::from_le_bytes(f.try_into().ok()?),
+    })
+}
+
+fn frame_len(b: &[u8]) -> Option<usize> {
+    let h = crate::zblock::frame_header(b)?;
+    let mut p = h.len;
+    loop {
+        let head = b.get(p..p + 3)?;
+        let bh = crate::zblock::BlockHeader::read(head);
+        p += 3 + bh.packed();
+        if bh.last {
+            break;
+        }
+    }
+    if h.checksum {
+        p += 4;
+    }
+    (p <= b.len()).then_some(p)
+}
+
+pub fn splits_into_frames(file: &File, e: &Entry) -> bool {
+    if e.method != ZSTD || e.packed < SPLIT_MIN {
+        return false;
+    }
+    let mut head = [0u8; 18];
+    if read_exact_at(file, &mut head[..18.min(e.packed as usize)], e.data_start).is_err() {
+        return false;
+    }
+    content_size(&head).is_some_and(|n| n < e.size && n <= SPLIT_FRAME_MAX)
+}
+
+pub fn decode_frames_to(file: &File, e: &Entry, out: &File, first_write: &dyn Fn()) -> Result<()> {
+    use rayon::prelude::*;
+    let mut buf = vec![0u8; SPLIT_WINDOW];
+    let mut pos = 0u64;
+    let mut out_at = 0u64;
+    let mut crc = crc32fast::Hasher::new();
+    let mut fired = false;
+    while pos < e.packed {
+        let n = (buf.len() as u64).min(e.packed - pos) as usize;
+        read_exact_at(file, &mut buf[..n], e.data_start + pos)?;
+        let mut pieces = Vec::new();
+        let mut p = 0usize;
+        while p + 8 <= n {
+            let magic = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap());
+            if crate::zblock::is_skippable(magic) {
+                let skip = 8 + u32::from_le_bytes(buf[p + 4..p + 8].try_into().unwrap()) as usize;
+                if p + skip > n {
+                    break;
+                }
+                p += skip;
+                continue;
+            }
+            let Some(len) = frame_len(&buf[p..n]) else { break };
+            let Some(size) = content_size(&buf[p..n]).filter(|&s| s <= SPLIT_FRAME_MAX) else {
+                return Err(damaged(e, "a zstd frame does not state its size"));
+            };
+            pieces.push(Piece { at: p, len, out_at, size: size as usize });
+            out_at += size;
+            p += len;
+        }
+        if pieces.is_empty() {
+            return Err(damaged(e, "a zstd frame is larger than S-Zip splits"));
+        }
+        if out_at > e.size {
+            return Err(too_big(e));
+        }
+        let data = &buf[..n];
+        let parts: Vec<Result<crc32fast::Hasher>> = pieces
+            .par_iter()
+            .map_init(
+                || (zstd::bulk::Decompressor::new().ok(), Vec::<u8>::new()),
+                |(d, scratch), piece| {
+                    let d = d.as_mut().ok_or_else(|| err("out of memory for the zstd decoder"))?;
+                    d.window_log_max(31)?;
+                    scratch.resize(piece.size, 0);
+                    let got = d.decompress_to_buffer(&data[piece.at..piece.at + piece.len], &mut scratch[..]).map_err(|x| damaged(e, x))?;
+                    if got != piece.size {
+                        return Err(damaged(e, "a zstd frame came out a different size than it states"));
+                    }
+                    crate::fsx::write_all_at(out, &scratch[..got], piece.out_at)?;
+                    let mut h = crc32fast::Hasher::new();
+                    h.update(&scratch[..got]);
+                    Ok(h)
+                },
+            )
+            .collect();
+        for h in parts {
+            crc.combine(&h?);
+        }
+        if !fired {
+            fired = true;
+            first_write();
+        }
+        pos += p as u64;
+    }
+    check(e, out_at, crc.finalize())
+}
+
 pub fn decode_to(file: &File, e: &Entry, out: &mut dyn Write, s: &mut Scratch) -> Result<()> {
     if e.packed == 0 {
         return check(e, 0, 0);

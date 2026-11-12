@@ -6,6 +6,7 @@ use crate::index::{local_data_start, read_at, set_spans, Entry};
 use crate::journal::{self, Loaded, Meta, Paths, Phase, ProgressWriter, State};
 use crate::names::{windows_parts, PART_SUFFIX};
 use crate::plan::{self, keep_path, limits, resolve_keep, should_seal, Report};
+use crate::prof;
 use crate::stream;
 use crate::wintime::system_time;
 use crate::zipwrite::{build_tail, with_offset};
@@ -204,7 +205,7 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options) -> Res
         if stop.load(Relaxed) {
             return Err(Fail::Stopped { msg: String::new(), done: done_count(cut_at), total });
         }
-        let free = fsx::volume(out).free;
+        let free = prof::time(prof::FREE, || fsx::volume(out).free);
         let e0 = todo[i];
         let marked = stream::load_mark(&mark_path).is_some_and(|m| m.lho == e0.lho);
         if marked || (can_free && stream::streamable(e0) && !keep.contains(&e0.name) && e0.size + entry_margin() > free) {
@@ -282,7 +283,8 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options) -> Res
         for _ in &batch {
             observe_archive(archive);
         }
-        let results: Vec<Res> = pool.install(|| {
+        let slowest = std::sync::atomic::AtomicU64::new(0);
+        let results: Vec<Res> = prof::time(prof::BATCH, || pool.install(|| {
             batch
                 .par_iter()
                 .map_init(
@@ -295,14 +297,18 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options) -> Res
                             Ok(f) => f,
                             Err(x) => return Res::Err(err(format!("cannot read the archive ({x})"))),
                         };
-                        match extract_one(f, s, e, out) {
+                        let t0 = std::time::Instant::now();
+                        let r = match extract_one(f, s, e, out) {
                             Ok(()) => Res::Ok,
                             Err(x) => Res::Err(x),
-                        }
+                        };
+                        slowest.fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
+                        r
                     },
                 )
                 .collect()
-        });
+        }));
+        prof::add(prof::SLOWEST, std::time::Duration::from_nanos(slowest.load(Relaxed)));
         let good = results.iter().take_while(|r| matches!(r, Res::Ok)).count();
         for (k, e) in batch.iter().enumerate().skip(good) {
             if matches!(results[k], Res::Ok) && !e.is_dir {
@@ -325,14 +331,14 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options) -> Res
         if good > 0 {
             let lowest = batch[good - 1].lho;
             let x = if entries.iter().any(|e| e.lho < lowest) { lowest } else { 0 };
-            progress.write(Phase::Cutting, x)?;
+            prof::time(prof::RECORD, || progress.write(Phase::Cutting, x))?;
             crash_point("cutting-recorded", None);
-            let cut = seal(&fh, x, remaining(x), &comment).and_then(|_| progress.write(Phase::Sealed, x));
+            let cut = prof::time(prof::SEAL, || seal(&fh, x, remaining(x), &comment)).and_then(|_| prof::time(prof::RECORD, || progress.write(Phase::Sealed, x)));
             if let Err(e) = cut {
                 return Err(Fail::Failed { msg: e.0, done: Some((done_count(cut_at), total)), interrupted: true });
             }
             cut_at = x;
-            fh = reopen(fh, archive)?;
+            fh = prof::time(prof::REOPEN, || reopen(fh, archive))?;
             crash_point("sealed-recorded", Some(archive));
         }
         let name = batch.get(good.max(1) - 1).map(|e| e.name.as_str()).unwrap_or("");
@@ -430,16 +436,18 @@ fn extract_one(f: &File, s: &mut Scratch, e: &Entry, out: &Path) -> Result<(), E
     let part = part_path(&target);
     let mut entry = e.clone();
     entry.data_start = ds;
-    let mut w = create_file(&part)?;
+    let mut w = prof::time(prof::CREATE, || create_file(&part))?;
     let written = (|| -> Result<(), Error> {
-        {
+        if crate::decode::splits_into_frames(f, &entry) {
+            prof::time(prof::DECODE, || crate::decode::decode_frames_to(f, &entry, &w, &|| crash_point("frames-written", None)))?;
+        } else {
             let mut fw = FirstWrite { inner: &mut w, fired: false };
-            decode_to(f, &entry, &mut fw, s)?;
+            prof::time(prof::DECODE, || decode_to(f, &entry, &mut fw, s))?;
         }
         if let Some(t) = system_time(e.mtime) {
             w.set_times(FileTimes::new().set_modified(t))?;
         }
-        w.sync_all()?;
+        prof::time(prof::FLUSH, || fsx::flush_no_sync(&w))?;
         Ok(())
     })();
     drop(w);
@@ -448,8 +456,7 @@ fn extract_one(f: &File, s: &mut Scratch, e: &Entry, out: &Path) -> Result<(), E
         return Err(x);
     }
     crash_point("written", None);
-    rename_retry(&part, &target)?;
-    fsync_path(&target)?;
+    prof::time(prof::RENAME, || rename_retry(&part, &target))?;
     crash_point("renamed", None);
     Ok(())
 }

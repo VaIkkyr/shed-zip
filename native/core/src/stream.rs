@@ -242,7 +242,7 @@ impl Input<'_> {
         if pos < self.start || pos + n as u64 > self.start + self.len as u64 {
             self.start = pos;
             self.len = (self.buf.len() as u64).min(self.end - pos) as usize;
-            read_full(self.f, &mut self.buf[..self.len], self.base + pos)?;
+            crate::prof::time(crate::prof::BIG_READ, || read_full(self.f, &mut self.buf[..self.len], self.base + pos))?;
         }
         let at = (pos - self.start) as usize;
         Ok(&self.buf[at..at + n])
@@ -276,8 +276,11 @@ impl Run<'_, '_> {
         if self.written + data.len() as u64 > self.b.entry.size {
             return Err(err(format!("\"{}\" comes out larger than the archive says (damaged archive)", self.b.entry.name)));
         }
-        crate::fsx::write_all_at(&self.out, data, self.written)?;
-        self.crc.update(data);
+        crate::prof::time(crate::prof::BIG_WRITE, || {
+            crate::fsx::write_all_at(&self.out, data, self.written)?;
+            self.crc.update(data);
+            Ok::<(), io::Error>(())
+        })?;
         self.written += data.len() as u64;
         (self.b.on_bytes)(self.written);
         Ok(())
@@ -288,6 +291,10 @@ impl Run<'_, '_> {
     }
 
     fn checkpoint(&mut self, read: u64, paused: Option<&Paused>) -> Result<(), Error> {
+        crate::prof::time(crate::prof::BIG_CHECKPOINT, || self.checkpoint_now(read, paused))
+    }
+
+    fn checkpoint_now(&mut self, read: u64, paused: Option<&Paused>) -> Result<(), Error> {
         self.out.sync_all()?;
         crash_point("stream-synced", None);
         let mut m = self.mark.clone();
@@ -394,7 +401,7 @@ fn stored(r: &mut Run) -> Result<(), Error> {
     while pos < e.packed {
         r.guard()?;
         let n = BUF.min((e.packed - pos) as usize);
-        read_full(r.b.archive, &mut buf[..n], ds + pos)?;
+        crate::prof::time(crate::prof::BIG_READ, || read_full(r.b.archive, &mut buf[..n], ds + pos))?;
         r.emit(&buf[..n])?;
         pos += n as u64;
         if r.due(pos) {
@@ -448,7 +455,7 @@ fn zstd_blocks(r: &mut Run) -> Result<(), Error> {
         };
         let bh = BlockHeader::read(input.get(pos, 3)?);
         let content = input.get(pos + 3, bh.packed())?;
-        dec.block(&bh, content).map_err(damaged)?;
+        crate::prof::time(crate::prof::BIG_DECODE, || dec.block(&bh, content)).map_err(damaged)?;
         let produced = dec.take();
         r.emit(produced)?;
         pos += 3 + bh.packed() as u64;

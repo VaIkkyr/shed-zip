@@ -301,6 +301,9 @@ fn extract_with<R: PlanView>(args: &Args, out: &Path, kind: &str, start: impl Fn
     }
     let status = Arc::new(StatusLine::new());
     let started = Instant::now();
+    if std::env::var_os("SHEDZIP_PROFILE").is_some() {
+        szip_core::prof::ON.store(true, Ordering::Relaxed);
+    }
     let s2 = status.clone();
     let opts: Options<R> = Options {
         keep: args.keep.clone(),
@@ -332,6 +335,9 @@ fn extract_with<R: PlanView>(args: &Args, out: &Path, kind: &str, start: impl Fn
     };
     let result = start(&opts);
     status.end();
+    if szip_core::prof::on() {
+        eprintln!("{}", szip_core::prof::report(started.elapsed()));
+    }
     match result {
         Ok(done) => {
             let after = match done.kept { 0 => "The archive is gone.".to_string(), 1 => "The archive now holds only the 1 kept entry.".to_string(), k => format!("The archive now holds only the {} kept entries.", count(k as u64)) };

@@ -12,6 +12,7 @@ pub mod ondemand;
 pub mod pack;
 pub mod packmove;
 pub mod plan;
+pub mod prof;
 pub mod rar;
 pub mod sets;
 pub mod sevenz;

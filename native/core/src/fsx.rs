@@ -150,3 +150,21 @@ impl Drop for Awake {
         }
     }
 }
+#[repr(C)]
+struct IoStatus {
+    status: usize,
+    info: usize,
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtFlushBuffersFileEx(handle: isize, flags: u32, params: *mut u8, size: u32, io: *mut IoStatus) -> i32;
+}
+
+const FLUSH_FLAGS_NO_SYNC: u32 = 2;
+
+pub fn flush_no_sync(f: &File) -> io::Result<()> {
+    let mut io = IoStatus { status: 0, info: 0 };
+    let r = unsafe { NtFlushBuffersFileEx(f.as_raw_handle() as isize, FLUSH_FLAGS_NO_SYNC, std::ptr::null_mut(), 0, &mut io) };
+    if r < 0 { f.sync_all() } else { Ok(()) }
+}
