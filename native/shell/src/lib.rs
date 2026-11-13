@@ -95,9 +95,7 @@ pub fn items_for(files: &[PathBuf]) -> Vec<MenuItem> {
         let n = sets.len();
         let firsts: Vec<PathBuf> = sets.iter().map(|s| s.first.clone()).collect();
         let run = |action: &'static str| Action::Run { action, archive: firsts[0].clone(), sources: firsts.clone() };
-        if sets.iter().any(|s| s.kind != "rar" || s.parts) {
-            v.push(item(format!("Extract {n} archives to their own folders, freeing space"), run("extract-each")));
-        }
+        v.push(item(format!("Extract {n} archives to their own folders, freeing space"), run("extract-each")));
         v.push(item(format!("Extract {n} archives to their own folders"), run("x-each")));
         v.push(separator());
         v.push(item(format!("Test {n} archives"), run("test-each")));
@@ -112,9 +110,7 @@ pub fn items_for(files: &[PathBuf]) -> Vec<MenuItem> {
         if kind != "rar" {
             v.push(item("Extract files...".into(), Action::Pick(zip.clone())));
         }
-        if kind != "rar" || set.parts {
-            v.push(item(format!("Extract to \"{name}\\\", freeing space"), run("extract")));
-        }
+        v.push(item(format!("Extract to \"{name}\\\", freeing space"), run("extract")));
         v.push(item(format!("Extract to \"{name}\\\""), run("x")));
         v.push(separator());
         if kind != "rar" {
@@ -408,8 +404,8 @@ mod tests {
         let rar = d.join("Old Game.rar");
         std::fs::write(&rar, b"Rar!").unwrap();
         let got = labels(&items_for(&[rar]));
-        assert_eq!(got[..5], ["Open in S-Zip", "Extract to \"Old Game\\\"", "---", "Test archive", "---"]);
-        assert!(!got.iter().any(|l| l.contains("freeing space") && l.contains("Old Game\\")), "no in-place extraction for RAR");
+        assert_eq!(got[..5], ["Open in S-Zip", "Extract to \"Old Game\\\", freeing space", "Extract to \"Old Game\\\"", "---", "Test archive"]);
+        assert!(!got.iter().any(|l| l == "Extract files..."), "a RAR keeps no files, so there is no picker");
     }
 
     #[test]
@@ -503,7 +499,7 @@ mod tests {
         assert_eq!(labels(&three)[0], "Extract 3 archives to their own folders, freeing space");
         let rars = d.join("Other.rar");
         std::fs::write(&rars, b"Rar!").unwrap();
-        assert_eq!(labels(&items_for(&[rar.clone(), rars]))[..2], ["Extract 2 archives to their own folders", "---"], "single RARs cannot free space, so that line is left out");
+        assert_eq!(labels(&items_for(&[rar.clone(), rars]))[..2], ["Extract 2 archives to their own folders, freeing space", "Extract 2 archives to their own folders"], "single RARs free space too");
         assert_eq!(labels(&items_for(&[rar, note]))[0], "Add to archive...", "an archive with a plain file is something to pack, not to extract");
     }
 

@@ -15,6 +15,7 @@ pub mod plan;
 pub mod prof;
 pub mod rar;
 pub mod rar5;
+pub mod rar5run;
 pub mod sets;
 pub mod sevenz;
 pub mod stream;

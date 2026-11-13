@@ -237,7 +237,7 @@ fn cmd_rar_parts(archive: &Path, out: &Path, pw: Option<&str>) -> i32 {
     }
     let progress = Progress::default();
     let started = Instant::now();
-    let resumed = szip_core::rar::has_run(out);
+    let resumed = szip_core::rar::has_run(out) || szip_core::rar5run::has_run(out);
     if !resumed {
         match szip_core::rar::open_pw(archive, pw) {
             Ok(o) => {
@@ -281,7 +281,7 @@ fn cmd_rar_parts(archive: &Path, out: &Path, pw: Option<&str>) -> i32 {
 }
 
 fn cmd_extract(args: &Args, archive: &Path, out: &Path) -> i32 {
-    if szip_core::rar::has_run(out) {
+    if szip_core::rar::has_run(out) || szip_core::rar5run::has_run(out) {
         return cmd_rar_parts(archive, out, args.password.as_deref());
     }
     match any::kind_for_run(archive, out) {

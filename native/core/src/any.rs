@@ -54,7 +54,7 @@ pub fn kind_of(path: &Path) -> Result<Kind> {
 }
 
 pub fn kind_for_run(archive: &Path, out: &Path) -> Kind {
-    if rar::has_run(out) {
+    if rar::has_run(out) || crate::rar5run::has_run(out) {
         return Kind::Rar;
     }
     let jp = crate::journal::paths(out);

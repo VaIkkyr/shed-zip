@@ -510,6 +510,9 @@ pub fn has_run(out: &Path) -> bool {
 }
 
 pub fn can_free(o: &Opened) -> std::result::Result<(), &'static str> {
+    if !o.multi && crate::stream::volume_can_free(&o.first) && crate::rar5run::why_not(&o.first).is_none() {
+        return Ok(());
+    }
     if !o.multi || volume_files(&o.first).len() < 2 {
         return Err("it is one file: RAR's license forbids changing a RAR, so only a multi-part RAR can free space as it goes, part by part");
     }
@@ -520,6 +523,11 @@ pub fn can_free(o: &Opened) -> std::result::Result<(), &'static str> {
 }
 
 pub fn peak_need(o: &Opened) -> u64 {
+    if !o.multi {
+        if let Some(n) = crate::rar5run::need(&o.first) {
+            return n;
+        }
+    }
     let vols = volume_files(&o.first);
     let vsize: Vec<u64> = vols.iter().map(|v| fs::metadata(v).map(|m| m.len()).unwrap_or(0)).collect();
     let vix = |e: &Entry| vols.iter().position(|v| v == Path::new(&e.volume)).unwrap_or(0);
@@ -572,6 +580,9 @@ pub fn volume_files(first: &Path) -> Vec<PathBuf> {
 }
 pub fn extract_freeing(archive: &Path, out: &Path, pw: Option<&str>, progress: &Progress, stop: &AtomicBool, deleted: &dyn Fn(&Path)) -> Result<FreeReport> {
     let _awake = crate::fsx::Awake::new();
+    if crate::rar5run::has_run(out) || (!has_run(out) && !crate::sets::set_of(archive).is_some_and(|s| s.parts) && crate::stream::volume_can_free(archive) && crate::rar5run::why_not(archive).is_none()) {
+        return crate::rar5run::extract(archive, out, progress, stop);
+    }
     let resumed = has_run(out);
     if !resumed {
         let o = open_pw(archive, pw)?;

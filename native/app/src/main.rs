@@ -173,7 +173,7 @@ fn plan_extract(archive: String, out: String, keep: Vec<String>, password: Optio
                 "text": sevenz::inplace::format_plan(&r),
             }));
         }
-        any::Kind::Rar if szip_core::rar::has_run(&out) => {
+        any::Kind::Rar if szip_core::rar::has_run(&out) || szip_core::rar5run::has_run(&out) => {
             return Ok(json!({ "fits": true, "ready": true, "need": 0, "free": szip_core::fsx::volume(&out).free, "freeAfter": 0, "unpacked": 0, "sameDrive": true, "peak": null, "keepCount": 0, "running": { "done": 0, "total": 0 }, "problems": [] }));
         }
         any::Kind::Rar if keep.is_empty() && matches!(any::open_with(&archive, password.as_deref()), Ok(any::Opened::Rar(ref r)) if szip_core::rar::can_free(r).is_ok()) => {

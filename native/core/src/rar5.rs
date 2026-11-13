@@ -11,7 +11,6 @@ const DCX: usize = 80;
 const LDC: usize = 16;
 const RC: usize = 44;
 const BC: usize = 20;
-const MAX_MATCH: u64 = 0x1001 + 3;
 const MAX_FILTER: u64 = 0x40_0000;
 const MIN_WINDOW: u64 = 0x4_0000;
 
