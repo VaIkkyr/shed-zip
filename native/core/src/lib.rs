@@ -14,6 +14,7 @@ pub mod packmove;
 pub mod plan;
 pub mod prof;
 pub mod rar;
+pub mod rar5;
 pub mod sets;
 pub mod sevenz;
 pub mod stream;

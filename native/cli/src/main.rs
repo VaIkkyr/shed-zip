@@ -93,7 +93,7 @@ fn parse() -> std::result::Result<Args, (String, i32)> {
         }
     }
     let (Some(cmd), Some(archive)) = (pos.first().cloned(), pos.get(1).cloned()) else { return Err((HELP.into(), 1)) };
-    if !matches!(cmd.as_str(), "list" | "test" | "plan" | "extract" | "x" | "mount" | "a" | "_create-bench" | "_blocks") || (cmd != "a" && pos.len() > 3) {
+    if !matches!(cmd.as_str(), "list" | "test" | "plan" | "extract" | "x" | "mount" | "a" | "_create-bench" | "_blocks" | "_rar5") || (cmd != "a" && pos.len() > 3) {
         return Err((HELP.into(), 1));
     }
     let sources: Vec<PathBuf> = if cmd == "a" { pos[2..].iter().map(PathBuf::from).chain(listed).collect() } else { Vec::new() };
@@ -535,6 +535,12 @@ fn run() -> Result<i32> {
             let bytes: usize = std::env::var("SZIP_BENCH_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
             let took = extract::create_bench(&args.archive, n, bytes)?;
             println!("created {n} files of {bytes} bytes in {:.2} s ({:.3} ms each)", took.as_secs_f64(), took.as_secs_f64() * 1000.0 / n as f64);
+            Ok(0)
+        }
+        "_rar5" => {
+            let t = Instant::now();
+            let n = szip_core::rar5::extract_all(&archive, &out)?;
+            println!("rar5: {n} files in {:.2} s", t.elapsed().as_secs_f64());
             Ok(0)
         }
         "_blocks" => {
