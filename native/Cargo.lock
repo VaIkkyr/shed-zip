@@ -3238,7 +3238,7 @@ dependencies = [
 
 [[package]]
 name = "szip"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde_json",
  "szip-core",
@@ -3247,7 +3247,7 @@ dependencies = [
 
 [[package]]
 name = "szip-app"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3259,7 +3259,7 @@ dependencies = [
 
 [[package]]
 name = "szip-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bzip2",
  "cc",
@@ -3282,7 +3282,7 @@ dependencies = [
 
 [[package]]
 name = "szip-shell"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "windows",
  "windows-core",
