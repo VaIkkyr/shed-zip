@@ -256,7 +256,7 @@ fn not_split(archive: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn inspect(archive: &Path, out: &Path, keep_specs: &[String]) -> Result<Plan> {
+pub fn inspect(archive: &Path, out: &Path, keep_specs: &[String], password: Option<&str>) -> Result<Plan> {
     not_split(archive)?;
     let archive = std::path::absolute(archive)?;
     let out = std::path::absolute(out)?;
@@ -277,10 +277,10 @@ pub fn inspect(archive: &Path, out: &Path, keep_specs: &[String]) -> Result<Plan
             let left = blocks_left(&st, s.progress.cut_at);
             let total = s.opened.header.items.len();
             let in_left: usize = s.opened.folder_items[..left].iter().map(|v| v.len()).sum();
-            (s.opened, problems, Some(Running { done: total - in_left, total }), Some(s.meta.keep))
+            (super::with_password(s.opened, password), problems, Some(Running { done: total - in_left, total }), Some(s.meta.keep))
         }
         None => {
-            let o = super::open(&archive)?;
+            let o = super::open_pw(&archive, password)?;
             let mut problems = o.problems.clone();
             problems.extend(out_dir_problems(&out));
             let kp = keep_path(&archive);
@@ -465,10 +465,10 @@ pub fn extract(archive: &Path, out: &Path, o: &Options<Plan>) -> std::result::Re
             let total = s.opened.header.items.len();
             let in_left: usize = s.opened.folder_items[..left].iter().map(|v| v.len()).sum();
             (o.on_resume)(total - in_left, total);
-            s
+            State { opened: super::with_password(s.opened, o.password), ..s }
         }
         None => {
-            let report = inspect(&archive, &out, &o.keep)?;
+            let report = inspect(&archive, &out, &o.keep, o.password)?;
             if !report.problems.is_empty() {
                 return Err(refused("the archive cannot be extracted safely", report));
             }
@@ -483,7 +483,8 @@ pub fn extract(archive: &Path, out: &Path, o: &Options<Plan>) -> std::result::Re
             }
             fs::create_dir_all(&out)?;
             remove_retry(&keep_path(&archive))?;
-            create(&jp, &archive, &report.opened, &report.keep_names)?
+            let s = create(&jp, &archive, &report.opened, &report.keep_names)?;
+            State { opened: super::with_password(s.opened, o.password), ..s }
         }
     };
     run(&archive, &out, &jp, state, o, resumed)

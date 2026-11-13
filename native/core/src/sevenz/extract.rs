@@ -153,7 +153,7 @@ pub fn block_threads(o: &Opened, k: usize, side: usize, threads: usize) -> u32 {
 }
 pub fn each_file(o: &Opened, path: &Path, file: &dyn crate::index::At, k: usize, threads: u32, stop: &AtomicBool, mut each: impl FnMut(usize, &mut dyn Read) -> Result<()>) -> Result<()> {
     let offs = o.header.pack_offsets();
-    let cx = Ctx { file, path, header: &o.header, pack_offsets: &offs, threads };
+    let cx = Ctx { file, path, header: &o.header, pack_offsets: &offs, threads, password: o.password.as_deref() };
     let mut r = folder_reader(&cx, &o.header.folders[k]).map_err(|e| err(e.to_string()))?;
     for &idx in &o.folder_items[k] {
         if stop.load(Relaxed) {
@@ -191,7 +191,7 @@ fn readable(o: &Opened) -> Vec<usize> {
     let mut v: Vec<usize> = (0..o.header.folders.len())
         .filter(|k| {
             let f = &o.header.folders[*k];
-            super::decode::unsupported(f).is_none() && !super::decode::is_encrypted(f)
+            super::decode::unsupported(f).is_none() && (!super::decode::is_encrypted(f) || o.password.is_some())
         })
         .collect();
     let _ = bad;

@@ -77,7 +77,7 @@ fn open_archive(path: String, password: Option<String>) -> Result<Value, String>
         .into_iter()
         .map(|e| Row { name: e.name, dir: e.is_dir, size: e.size, packed: e.packed, method: e.method, modified: e.modified, encrypted: e.encrypted })
         .collect();
-    let out = default_out_of(&archive);
+    let out = free_out(&archive, default_out_of(&archive));
     let running = match peek(&archive, &out) {
         journal::Peek::Running { done, total, .. } => Some(json!({ "done": done, "total": total })),
         _ => None,
@@ -100,10 +100,47 @@ fn open_archive(path: String, password: Option<String>) -> Result<Value, String>
         "files": rows.iter().filter(|r| !r.dir).count(),
         "unpacked": rows.iter().map(|r| r.size).sum::<u64>(),
         "entries": rows,
-        "problems": o.problems().iter().map(|p| format!("{}: {}", p.name, p.error)).collect::<Vec<_>>(),
+        "problems": short_problems(o.problems()),
         "defaultOut": out.display().to_string(),
         "running": running,
     }))
+}
+
+fn free_out(archive: &Path, base: PathBuf) -> PathBuf {
+    let ours = |p: &Path| {
+        szip_core::rar::has_run(p)
+            || match peek(archive, p) {
+                journal::Peek::Running { archive: a, .. } => journal::same_path(Path::new(&a), archive),
+                _ => false,
+            }
+    };
+    let usable = |p: &Path| !p.exists() || std::fs::read_dir(p).map(|mut d| d.next().is_none()).unwrap_or(false) || ours(p);
+    if usable(&base) {
+        return base;
+    }
+    let name = base.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    (2..1000).map(|n| base.with_file_name(format!("{name} ({n})"))).find(|c| usable(c)).unwrap_or(base)
+}
+
+fn short_problems(ps: &[szip_core::index::Problem]) -> Vec<String> {
+    let mut kinds: Vec<&str> = Vec::new();
+    for p in ps {
+        if !kinds.contains(&p.kind) {
+            kinds.push(p.kind);
+        }
+    }
+    kinds
+        .into_iter()
+        .map(|k| {
+            let all: Vec<&szip_core::index::Problem> = ps.iter().filter(|p| p.kind == k).collect();
+            let p = all[0];
+            if p.error.contains(szip_core::rar::NEEDS_PASSWORD) {
+                return "The archive needs a password.".to_string();
+            }
+            let more = if all.len() > 1 { format!(" ({} more like it)", all.len() - 1) } else { String::new() };
+            format!("{}: {}{more}", p.name, p.error.trim_end_matches('.'))
+        })
+        .collect()
 }
 
 fn peek(archive: &Path, out: &Path) -> journal::Peek {
@@ -119,7 +156,7 @@ fn plan_extract(archive: String, out: String, keep: Vec<String>, password: Optio
     let (archive, out) = (PathBuf::from(&archive), PathBuf::from(&out));
     match any::kind_for_run(&archive, &out) {
         any::Kind::SevenZ => {
-            let r = sevenz::inplace::inspect(&archive, &out, &keep).map_err(|e| e.0)?;
+            let r = sevenz::inplace::inspect(&archive, &out, &keep, password.as_deref()).map_err(|e| e.0)?;
             return Ok(json!({
                 "fits": r.fits,
                 "ready": r.fits && r.problems.is_empty(),
@@ -132,7 +169,7 @@ fn plan_extract(archive: String, out: String, keep: Vec<String>, password: Optio
                 "keepCount": r.keep_count,
                 "keepExtra": r.keep_extra,
                 "running": r.running.as_ref().map(|x| json!({ "done": x.done, "total": x.total })),
-                "problems": r.problems.iter().map(|p| format!("{}: {}", p.name, p.error)).collect::<Vec<_>>(),
+                "problems": short_problems(&r.problems),
                 "text": sevenz::inplace::format_plan(&r),
             }));
         }
@@ -143,7 +180,7 @@ fn plan_extract(archive: String, out: String, keep: Vec<String>, password: Optio
             let Ok(any::Opened::Rar(r)) = any::open_with(&archive, password.as_deref()) else { return Err("cannot open the RAR".into()) };
             let free = szip_core::fsx::volume(&out).free;
             let need = szip_core::rar::peak_need(&r);
-            let problems: Vec<String> = r.problems.iter().map(|p| format!("{}: {}", p.name, p.error)).collect();
+            let problems: Vec<String> = short_problems(&r.problems);
             let fits = free >= need + (512 << 20);
             return Ok(json!({
                 "fits": fits,
@@ -173,7 +210,7 @@ fn plan_extract(archive: String, out: String, keep: Vec<String>, password: Optio
                 "peak": null,
                 "keepCount": 0,
                 "running": null,
-                "problems": o.problems().iter().map(|p| format!("{}: {}", p.name, p.error)).collect::<Vec<_>>(),
+                "problems": short_problems(o.problems()),
                 "text": any::why_not_in_place(&archive, &o),
             }));
         }
@@ -191,7 +228,7 @@ fn plan_extract(archive: String, out: String, keep: Vec<String>, password: Optio
         "peak": r.sim.peak_entry.as_ref().map(|(n, s)| json!({ "name": n, "size": s })),
         "keepCount": r.keep_count,
         "running": r.running.as_ref().map(|x| json!({ "done": x.done, "total": x.total })),
-        "problems": r.problems.iter().map(|p| format!("{}: {}", p.name, p.error)).collect::<Vec<_>>(),
+        "problems": short_problems(&r.problems),
         "text": plan::format_plan(&r),
     }))
 }
@@ -368,13 +405,13 @@ trait Problems {
 
 impl Problems for plan::Report {
     fn problem_lines(&self) -> Vec<String> {
-        self.problems.iter().take(15).map(|p| format!("{}: {}", p.name, p.error)).collect()
+        short_problems(&self.problems)
     }
 }
 
 impl Problems for sevenz::inplace::Plan {
     fn problem_lines(&self) -> Vec<String> {
-        self.problems.iter().take(15).map(|p| format!("{}: {}", p.name, p.error)).collect()
+        short_problems(&self.problems)
     }
 }
 
@@ -384,10 +421,10 @@ fn inplace_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: PathBuf, keep
     let sample = move || l2.lock().unwrap().clone();
     let kind = any::kind_for_run(&archive, &out);
     spawn_job(app, jobs, sample, move |stop| match kind {
-        any::Kind::SevenZ => run_inplace(&live, &stop, &out, keep, "7z", |o| sevenz::inplace::extract(&archive, &out, o)),
+        any::Kind::SevenZ => run_inplace(&live, &stop, &out, keep, password.as_deref(), |o| sevenz::inplace::extract(&archive, &out, o)),
         any::Kind::Rar => run_rar_parts(&live, &stop, &archive, &out, &keep, password.as_deref()),
         any::Kind::Fast => Outcome::Failed(format!("Not started: {}.", any::FAST_IN_PLACE)),
-        any::Kind::Zip => run_inplace(&live, &stop, &out, keep, "zip", |o| inplace::extract(&archive, &out, o)),
+        any::Kind::Zip => run_inplace(&live, &stop, &out, keep, password.as_deref(), |o| inplace::extract(&archive, &out, o)),
     })
 }
 
@@ -420,7 +457,7 @@ fn run_rar_parts(live: &Mutex<Sample>, stop: &AtomicBool, archive: &Path, out: &
     }
 }
 
-fn run_inplace<R: Problems>(live: &Mutex<Sample>, stop: &AtomicBool, out: &Path, keep: Vec<String>, _kind: &str, start: impl FnOnce(&inplace::Options<R>) -> std::result::Result<inplace::Done, inplace::Fail<R>>) -> Outcome {
+fn run_inplace<R: Problems>(live: &Mutex<Sample>, stop: &AtomicBool, out: &Path, keep: Vec<String>, password: Option<&str>, start: impl FnOnce(&inplace::Options<R>) -> std::result::Result<inplace::Done, inplace::Fail<R>>) -> Outcome {
     {
         let notes = Mutex::new(Vec::<String>::new());
         let on_progress = |s: &inplace::Status| {
@@ -434,6 +471,7 @@ fn run_inplace<R: Problems>(live: &Mutex<Sample>, stop: &AtomicBool, out: &Path,
             on_resume: &|done, total| notes.lock().unwrap().push(format!("Continued from {} of {}.", plan::count(done as u64), plan::count(total as u64))),
             on_missing: &|names| notes.lock().unwrap().push(format!("{} files finished earlier are no longer in the folder (moved or deleted?).", names.len())),
             on_progress: &on_progress,
+            password,
         };
         let result = start(&opts);
         let notes = notes.into_inner().unwrap().join(" ");

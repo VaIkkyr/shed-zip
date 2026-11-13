@@ -1,3 +1,4 @@
+pub mod aes;
 pub mod decode;
 pub mod extract;
 pub mod header;
@@ -23,6 +24,7 @@ pub struct Opened {
     pub parts: Vec<Vec<String>>,
     pub folder_items: Vec<Vec<usize>>,
     pub problems: Vec<Problem>,
+    pub password: Option<String>,
 }
 
 impl Opened {
@@ -47,7 +49,7 @@ impl Opened {
     }
 }
 
-fn header_bytes(path: &Path, file: &dyn crate::index::At, size: u64, start: &Start) -> Result<(Vec<u8>, u64, u64, bool)> {
+fn header_bytes(path: &Path, file: &dyn crate::index::At, size: u64, start: &Start, password: Option<&str>) -> Result<(Vec<u8>, u64, u64, bool)> {
     let at = START_LEN.checked_add(start.next_off).filter(|a| a.checked_add(start.next_size).is_some_and(|e| e <= size));
     let at = at.ok_or_else(|| err("the 7z header is past the end of the file (a damaged or cut archive, or one part of a multi-part 7z)"))?;
     if start.next_size > MAX_HEADER {
@@ -69,7 +71,11 @@ fn header_bytes(path: &Path, file: &dyn crate::index::At, size: u64, start: &Sta
         let h = Header { pack_pos: s.pack_pos, pack_sizes: s.pack_sizes, pack_crcs: s.pack_crcs, folders: s.folders, items: Vec::new() };
         let f = &h.folders[0];
         if let Some(why) = unsupported(f) {
-            return Err(err(if is_encrypted(f) { "the 7z header is encrypted (file names need a password)".to_string() } else { format!("the 7z header {why}") }));
+            return Err(err(format!("the 7z header {why}")));
+        }
+        let locked = is_encrypted(f);
+        if locked && password.is_none() {
+            return Err(err(format!("even the file names are encrypted: the archive {}", crate::rar::NEEDS_PASSWORD)));
         }
         let (fstart, flen) = h.folder_span(0);
         if fstart.checked_add(flen).is_none_or(|e| e > at) {
@@ -81,9 +87,13 @@ fn header_bytes(path: &Path, file: &dyn crate::index::At, size: u64, start: &Sta
             return Err(err("the 7z header is larger than 1 GB"));
         }
         let offs = h.pack_offsets();
-        let cx = Ctx { file, path, header: &h, pack_offsets: &offs, threads: 1 };
+        let cx = Ctx { file, path, header: &h, pack_offsets: &offs, threads: 1, password };
         let mut out = Vec::with_capacity(usize_ as usize);
-        folder_reader(&cx, f)?.read_to_end(&mut out).map_err(|e| err(format!("the 7z header cannot be unpacked ({e})")))?;
+        let read = folder_reader(&cx, f).and_then(|mut r| r.read_to_end(&mut out));
+        if locked && (read.is_err() || f.crc.is_some_and(|c| c != crc32fast::hash(&out))) {
+            return Err(err(crate::rar::WRONG_PASSWORD));
+        }
+        read.map_err(|e| err(format!("the 7z header cannot be unpacked ({e})")))?;
         if f.crc.is_some_and(|c| c != crc32fast::hash(&out)) {
             return Err(err("the 7z header is damaged (its unpacked checksum does not match)"));
         }
@@ -93,6 +103,11 @@ fn header_bytes(path: &Path, file: &dyn crate::index::At, size: u64, start: &Sta
 }
 
 pub fn open(path: &Path) -> Result<Opened> {
+    open_pw(path, None)
+}
+
+pub fn open_pw(path: &Path, password: Option<&str>) -> Result<Opened> {
+    let password = password.filter(|p| !p.is_empty());
     let file = crate::index::open_at(path)?;
     let size = file.size()?;
     let head = read_at(&*file, 0, 32.min(size as usize)).map_err(|_| err("not a 7z archive"))?;
@@ -100,10 +115,40 @@ pub fn open(path: &Path) -> Result<Opened> {
     let (header, header_at, tail_at, encoded) = if start.next_size == 0 {
         (Header::default(), START_LEN, START_LEN, false)
     } else {
-        let (bytes, at, tail_at, encoded) = header_bytes(path, &*file, size, &start)?;
+        let (bytes, at, tail_at, encoded) = header_bytes(path, &*file, size, &start, password)?;
         (parse_header(&bytes)?, at, tail_at, encoded)
     };
-    Ok(analyze(path, size, start, header, header_at, tail_at, encoded))
+    let mut o = analyze(path, size, start, header, header_at, tail_at, encoded);
+    if let Some(pw) = password {
+        o.password = Some(pw.to_string());
+        if o.problems.iter().any(|p| p.kind == "encrypted") {
+            o.problems.retain(|p| p.kind != "encrypted");
+            check_password(path, &*file, &o)?;
+        }
+    }
+    Ok(o)
+}
+
+pub fn with_password(mut o: Opened, password: Option<&str>) -> Opened {
+    if let Some(pw) = password.filter(|p| !p.is_empty()) {
+        o.password = Some(pw.to_string());
+        o.problems.retain(|p| p.kind != "encrypted");
+    }
+    o
+}
+
+fn check_password(path: &Path, file: &dyn crate::index::At, o: &Opened) -> Result<()> {
+    const ENOUGH: &str = "the password was checked";
+    let Some(k) = (0..o.header.folders.len()).filter(|&k| is_encrypted(&o.header.folders[k]) && !o.folder_items[k].is_empty()).min_by_key(|&k| o.header.folders[k].size()) else { return Ok(()) };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let r = extract::each_file(o, path, file, k, 1, &stop, |_, r| {
+        std::io::copy(&mut r.take(16 << 20), &mut std::io::sink()).map_err(|e| err(e.to_string()))?;
+        Err(err(ENOUGH))
+    });
+    match r {
+        Err(e) if !e.0.ends_with(ENOUGH) => Err(err(crate::rar::WRONG_PASSWORD)),
+        _ => Ok(()),
+    }
 }
 
 pub fn analyze(path: &Path, size: u64, start: Start, header: Header, header_at: u64, tail_at: u64, encoded: bool) -> Opened {
@@ -132,16 +177,20 @@ pub fn analyze(path: &Path, size: u64, start: Start, header: Header, header_at: 
             folder_items[f].push(k);
         }
     }
+    let mut locked = false;
     for (f, items) in header.folders.iter().zip(&folder_items) {
         let first = items.first().map(|k| header.items[*k].name.as_str()).unwrap_or("(a block without files)");
         let others = if items.len() > 1 { format!(" (and the {} other files in its block)", items.len() - 1) } else { String::new() };
-        if is_encrypted(f) {
-            problems.push(Problem::new("encrypted", first, &format!("is encrypted (password protected){others}")));
-        } else if let Some(why) = unsupported(f) {
+        locked |= is_encrypted(f);
+        if let Some(why) = unsupported(f) {
             problems.push(Problem::new("method", first, &format!("{why}{others}")));
         }
     }
-    Opened { size, start, header, header_at, tail_at, encoded, parts, folder_items, problems }
+    if locked {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        problems.push(Problem::new("encrypted", &name, crate::rar::NEEDS_PASSWORD));
+    }
+    Opened { size, start, header, header_at, tail_at, encoded, parts, folder_items, problems, password: None }
 }
 
 pub fn method_of(o: &Opened, it: &Item) -> String {

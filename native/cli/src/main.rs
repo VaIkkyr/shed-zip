@@ -27,7 +27,7 @@ const HELP: &str = "Shed-Zip (S-Zip) native: extract a zip or 7z while it shrink
                          (compress in place: needs only a little free space)
       --sources-list <file>  more files or folders to add, one per line
       folder  adds the folder itself;  folder\\*  adds what is in it
-      --password <p>     the password of an encrypted RAR
+      --password <p>     the password of an encrypted RAR or 7z
       --threads <n>      worker threads (test and a: every core; extract and x: half)
 
 Everything is extracted. Kept files also stay in the archive, which then
@@ -338,6 +338,7 @@ fn extract_with<R: PlanView>(args: &Args, out: &Path, kind: &str, start: impl Fn
                 p.name
             ));
         },
+        password: args.password.as_deref(),
     };
     let result = start(&opts);
     status.end();
@@ -605,7 +606,7 @@ fn run() -> Result<i32> {
             eprintln!("Cannot plan: {}.", any::RAR_IN_PLACE);
             Ok(2)
         }
-        "plan" if any::kind_for_run(&archive, &out) == any::Kind::SevenZ => match sevenz::inplace::inspect(&archive, &out, &args.keep) {
+        "plan" if any::kind_for_run(&archive, &out) == any::Kind::SevenZ => match sevenz::inplace::inspect(&archive, &out, &args.keep, args.password.as_deref()) {
             Ok(r) => {
                 println!("{}", sevenz::inplace::format_plan(&r));
                 Ok(if r.problems.is_empty() && r.fits { 0 } else { 2 })

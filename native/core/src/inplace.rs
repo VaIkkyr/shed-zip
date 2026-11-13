@@ -64,6 +64,7 @@ pub struct Options<'a, R = Report> {
     pub on_resume: &'a dyn Fn(usize, usize),
     pub on_missing: &'a dyn Fn(&[String]),
     pub on_progress: &'a dyn Fn(&Status),
+    pub password: Option<&'a str>,
 }
 
 fn refused(msg: &str, report: Report) -> Fail {

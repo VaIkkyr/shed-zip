@@ -79,7 +79,7 @@ pub fn is_encrypted(f: &Folder) -> bool {
 pub fn unsupported(f: &Folder) -> Option<String> {
     for c in &f.coders {
         let id = c.id.as_slice();
-        let ok = matches!(id, ID_COPY | ID_LZMA | ID_LZMA2 | ID_PPMD | ID_BCJ | ID_BCJ2 | ID_PPC | ID_IA64 | ID_ARM | ID_ARMT | ID_SPARC | ID_ARM64 | ID_RISCV | ID_DELTA | ID_DEFLATE | ID_BZIP2 | ID_ZSTD);
+        let ok = matches!(id, ID_COPY | ID_LZMA | ID_LZMA2 | ID_PPMD | ID_BCJ | ID_BCJ2 | ID_PPC | ID_IA64 | ID_ARM | ID_ARMT | ID_SPARC | ID_ARM64 | ID_RISCV | ID_DELTA | ID_DEFLATE | ID_BZIP2 | ID_ZSTD | ID_AES);
         if !ok {
             return Some(format!("is compressed with {}, which this version cannot read", coder_name(c)));
         }
@@ -136,9 +136,10 @@ pub struct Ctx<'a> {
     pub header: &'a Header,
     pub pack_offsets: &'a [u64],
     pub threads: u32,
+    pub password: Option<&'a str>,
 }
 
-fn decoder<'a>(c: &Coder, mut inputs: Vec<Box<dyn Read + 'a>>, size: u64, threads: u32) -> io::Result<Box<dyn Read + 'a>> {
+fn decoder<'a>(c: &Coder, mut inputs: Vec<Box<dyn Read + 'a>>, size: u64, threads: u32, password: Option<&str>) -> io::Result<Box<dyn Read + 'a>> {
     let id = c.id.as_slice();
     if id == ID_BCJ2 {
         return Ok(Box::new(lzma_rust2::filter::bcj2::Bcj2Reader::try_new(inputs, size).map_err(bad)?));
@@ -147,6 +148,7 @@ fn decoder<'a>(c: &Coder, mut inputs: Vec<Box<dyn Read + 'a>>, size: u64, thread
     let p = &c.props;
     Ok(match id {
         ID_COPY => input,
+        ID_AES => Box::new(super::aes::AesReader::new(input, p, password.ok_or_else(|| bad(crate::rar::NEEDS_PASSWORD))?)?),
         ID_LZMA => {
             let dict = u32::from_le_bytes(p[1..5].try_into().unwrap());
             Box::new(lzma_rust2::LzmaReader::new_with_props(input, size, p[0], dict, None).map_err(bad)?)
@@ -198,7 +200,7 @@ fn out_stream<'a>(cx: &Ctx<'a>, f: &Folder, out: usize, depth: usize) -> io::Res
     for j in first_in..first_in + c.ins {
         inputs.push(in_stream(cx, f, j, depth)?);
     }
-    let d = decoder(c, inputs, size, 1)?;
+    let d = decoder(c, inputs, size, 1, cx.password)?;
     Ok(Box::new(Exact { inner: d, left: size, what: "a block" }))
 }
 
