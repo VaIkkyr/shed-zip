@@ -32,7 +32,10 @@ files grow once unpacked, plus some spare.
   originals are deleted as they go in, so you can pack up a full drive too.
 - **It is quick.** Every core of your processor works at once.
 - **It opens what you have.** .zip, .7z, .rar and S-Zip's own .szip, including
-  multi-part RAR sets, split 7z files and password protected RAR.
+  multi-part RAR sets, split 7z files and password protected 7z and RAR. It
+  just asks for the password.
+- **Many at once.** Select several archives, right-click, and extract them all,
+  each into its own folder.
 
 ## How fast
 
@@ -77,6 +80,10 @@ Right-click an archive and open the **S-Zip** menu:
 - **Check free space**: see what it needs before you start.
 - **Test archive**: check every file without unpacking anything.
 
+Select several archives and the menu offers **Extract 3 archives to their own
+folders** (with or without freeing space) and **Test 3 archives**. They run one
+after another, and you get a short list of how each one went.
+
 Right-click files or folders to compress them:
 
 - **Add to "name.szip"**: makes an archive and keeps the originals.
@@ -106,7 +113,9 @@ and carries on.
 - A single RAR file can only be extracted normally: RAR's license does not
   allow other programs to change RAR files. Multi-part RAR sets do free space,
   one part at a time.
-- Password protected zip and 7z archives are not supported yet.
+- If the folder S-Zip would extract into already has files in it, S-Zip picks a
+  new one next to it, like "name (2)".
+- Password protected zip archives are not supported yet.
 - `.szip` archives open in any tool that reads 7z.
 
 ## Command line
@@ -118,6 +127,7 @@ szip plan    game.zip              what it needs, changes nothing
 szip extract game.zip              extract and delete the archive as it goes
 szip extract game.zip --keep saves keep the saves folder in the archive
 szip x       game.zip              normal extract, the archive stays
+szip x       locked.7z -p "secret" with a password
 szip a       backup.szip Photos    make an archive
 szip a       backup.zip Photos --move   and delete the originals as they go in
 ```
