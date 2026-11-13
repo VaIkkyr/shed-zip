@@ -557,7 +557,7 @@ fn main() {
                 _ => String::new(),
             };
             let size = match action.as_str() {
-                "x" | "test" | "add" => Some((520.0, 292.0)),
+                "x" | "test" | "add" | "extract-each" | "x-each" | "test-each" => Some((520.0, 292.0)),
                 "extract" | "pick" | "plan" => Some((560.0, 520.0)),
                 _ => None,
             };

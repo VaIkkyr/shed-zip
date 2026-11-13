@@ -45,17 +45,16 @@ fn separator() -> MenuItem {
 #[path = "../../core/src/sets.rs"]
 mod sets;
 
-fn selection_set(files: &[PathBuf]) -> Option<sets::Set> {
-    let mut found: Option<sets::Set> = None;
+fn selection_sets(files: &[PathBuf]) -> Option<Vec<sets::Set>> {
+    let mut found: Vec<sets::Set> = Vec::new();
     for f in files {
         let s = sets::set_of(f)?;
-        match &found {
-            Some(prev) if !prev.first.as_os_str().eq_ignore_ascii_case(s.first.as_os_str()) => return None,
-            Some(_) => {}
-            None => found = Some(s),
+        if !found.iter().any(|prev| prev.first.as_os_str().eq_ignore_ascii_case(s.first.as_os_str())) {
+            found.push(s);
         }
     }
-    found.filter(|s| s.first.is_file())
+    found.retain(|s| s.first.is_file());
+    (!found.is_empty()).then_some(found)
 }
 fn short(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
@@ -91,7 +90,20 @@ pub fn items_for(files: &[PathBuf]) -> Vec<MenuItem> {
         return Vec::new();
     }
     let mut v = Vec::new();
-    if let Some(set) = selection_set(files) {
+    let sets = selection_sets(files).unwrap_or_default();
+    if sets.len() > 1 {
+        let n = sets.len();
+        let firsts: Vec<PathBuf> = sets.iter().map(|s| s.first.clone()).collect();
+        let run = |action: &'static str| Action::Run { action, archive: firsts[0].clone(), sources: firsts.clone() };
+        if sets.iter().any(|s| s.kind != "rar" || s.parts) {
+            v.push(item(format!("Extract {n} archives to their own folders, freeing space"), run("extract-each")));
+        }
+        v.push(item(format!("Extract {n} archives to their own folders"), run("x-each")));
+        v.push(separator());
+        v.push(item(format!("Test {n} archives"), run("test-each")));
+        v.push(separator());
+    }
+    if let Some(set) = (sets.len() == 1).then(|| sets.into_iter().next()).flatten() {
         let kind = set.kind;
         let zip = set.first.clone();
         let name = short(&set.base);
@@ -443,12 +455,56 @@ mod tests {
         }
         let other = d.join("Other.part01.rar");
         std::fs::write(&other, b"Rar!").unwrap();
-        assert_eq!(labels(&items_for(&[parts[0].clone(), other]))[0], "Add to archive...", "two different sets are not one archive");
+        let two = items_for(&[parts[3].clone(), other.clone(), parts[0].clone()]);
+        assert_eq!(labels(&two)[..2], ["Extract 2 archives to their own folders, freeing space", "Extract 2 archives to their own folders"], "two different sets are two archives");
+        match &two[0].action {
+            Some(Action::Run { action: "extract-each", sources, .. }) => assert_eq!(sources, &vec![parts[0].clone(), other]),
+            got => panic!("unexpected {got:?}"),
+        }
         for ext in ["7z.001", "7z.002"] {
             std::fs::write(d.join(format!("Game.{ext}")), b"7z").unwrap();
         }
         let items = items_for(&[d.join("Game.7z.002")]);
         assert_eq!(labels(&items)[2], "Extract to \"Game\\\", freeing space");
+    }
+
+    #[test]
+    fn different_archives_get_extract_each() {
+        let d = tmp("each");
+        let rar = d.join("PNG_StreetLamps_[FreeAddon].rar");
+        let sz = d.join("PNG_RealAirTraffic_[FreeAddon]_ETS2.7z");
+        let zip = d.join("maps.zip");
+        let note = d.join("notes.txt");
+        for (p, b) in [(&rar, &b"Rar!"[..]), (&sz, b"7z"), (&zip, b"PK"), (&note, b"x")] {
+            std::fs::write(p, b).unwrap();
+        }
+        let items = items_for(&[rar.clone(), sz.clone()]);
+        assert_eq!(
+            labels(&items),
+            vec![
+                "Extract 2 archives to their own folders, freeing space",
+                "Extract 2 archives to their own folders",
+                "---",
+                "Test 2 archives",
+                "---",
+                "Add to archive...",
+                &format!("Add to \"{}.szip\"", d.file_name().unwrap().to_string_lossy()),
+                &format!("Compress to \"{}.zip\", freeing space", d.file_name().unwrap().to_string_lossy()),
+            ]
+        );
+        let want = vec![rar.clone(), sz.clone()];
+        for (it, verb) in items.iter().zip(["extract-each", "x-each", "", "test-each"]) {
+            if verb.is_empty() {
+                continue;
+            }
+            assert_eq!(it.action, Some(Action::Run { action: verb, archive: rar.clone(), sources: want.clone() }));
+        }
+        let three = items_for(&[zip.clone(), rar.clone(), sz.clone(), zip.clone()]);
+        assert_eq!(labels(&three)[0], "Extract 3 archives to their own folders, freeing space");
+        let rars = d.join("Other.rar");
+        std::fs::write(&rars, b"Rar!").unwrap();
+        assert_eq!(labels(&items_for(&[rar.clone(), rars]))[..2], ["Extract 2 archives to their own folders", "---"], "single RARs cannot free space, so that line is left out");
+        assert_eq!(labels(&items_for(&[rar, note]))[0], "Add to archive...", "an archive with a plain file is something to pack, not to extract");
     }
 
     #[test]

@@ -527,6 +527,7 @@ async function runFromMenu(st) {
   const r = st.run;
   S.fromMenu = r !== 'move';
   document.body.classList.toggle('menu', S.fromMenu);
+  if (/-each$/.test(r)) return runEach(r.replace(/-each$/, ''), st.add && st.add.length ? st.add : [st.open]);
   if (r === 'add') {
     const target = st.open;
     const szip = /\.szip$/i.test(target);
@@ -563,6 +564,73 @@ async function runFromMenu(st) {
   };
   if (a.format === 'RAR') return go([]);
   askKeep(go, null, true);
+}
+
+function runEach(mode, paths) {
+  S.batch = { mode, paths, i: 0, results: [], started: performance.now(), stopped: false, note: '' };
+  return nextInBatch();
+}
+
+async function nextInBatch() {
+  const B = S.batch;
+  while (!B.stopped && B.i < B.paths.length) {
+    const path = B.paths[B.i];
+    const skip = (state, message) => {
+      B.results.push({ name: baseName(path), state, message });
+      B.i++;
+    };
+    let a;
+    try {
+      a = await loadArchive(path);
+    } catch (e) {
+      if (/Cancelled/.test(String(e))) skip('skipped', 'no password was given.');
+      else skip('failed', String(e).replace(/^Error:\s*/, ''));
+      continue;
+    }
+    B.note = '';
+    if (B.mode === 'test') return startJob({ kind: 'test', archive: a.path }, `Testing ${a.name}`, a.name);
+    if (B.mode === 'x' || a.inPlace === false) {
+      if (B.mode !== 'x') B.note = 'The archive stays: a single RAR cannot be shrunk.';
+      return startJob({ kind: 'extract', archive: a.path, out: a.defaultOut }, `Extracting ${a.name}`, a.defaultOut);
+    }
+    let p;
+    try {
+      p = await invoke('plan_extract', { archive: a.path, out: a.defaultOut, keep: [], password: S.pw || null });
+    } catch (e) {
+      skip('failed', String(e).replace(/^Error:\s*/, ''));
+      continue;
+    }
+    if (!p.ready) {
+      skip('skipped', p.problems.length ? p.problems.slice(0, 3).join(' ') : `it needs ${bytes(p.need)} free and ${bytes(p.free)} is free.`);
+      continue;
+    }
+    return startJob({ kind: 'inplace', archive: a.path, out: a.defaultOut, keep: [] }, `Extracting ${a.name}`, a.defaultOut);
+  }
+  batchSummary();
+}
+
+function batchStep(j) {
+  const B = S.batch;
+  clearInterval(j.tick);
+  const msg = String(j.message || '').replace(/\s*\n\s*/g, ' ').trim();
+  B.results.push({ name: baseName(j.req.archive), state: j.state, message: [msg, j.state === 'done' ? B.note : ''].filter(Boolean).join(' ') });
+  B.i++;
+  if (j.state === 'stopped') B.stopped = true;
+  S.job = null;
+  nextInBatch();
+}
+
+function batchSummary() {
+  const B = S.batch;
+  S.batch = null;
+  for (let k = B.results.length; k < B.paths.length; k++) B.results.push({ name: baseName(B.paths[k]), state: 'skipped', message: 'stopped before it.' });
+  const n = B.results.length;
+  const ok = B.results.filter((r) => r.state === 'done').length;
+  const word = { done: 'Done', stopped: 'Stopped', skipped: 'Not started', failed: 'Failed' };
+  const message = B.results.map((r) => `${r.name}\n${word[r.state] || 'Failed'}: ${r.message || ''}`.trim()).join('\n\n');
+  const state = B.stopped ? 'stopped' : ok === n ? 'done' : 'failed';
+  S.job = { id: 0, req: { kind: B.mode === 'test' ? 'test' : 'extract' }, title: `${B.mode === 'test' ? 'Testing' : 'Extracting'} ${count(n)} archives`, sub: '', after: {}, started: B.started, state, head: B.stopped ? 'Stopped' : ok === n ? 'Done' : `${count(ok)} of ${count(n)} done`, message, raw: true };
+  drawJob();
 }
 
 function plainText(s) {
@@ -694,9 +762,14 @@ async function startJob(req, title, sub, after = {}) {
   try {
     if (req.kind !== 'pack') req.password = S.pw || null;
     const id = await invoke('start_job', { req });
-    S.job = { id, req, title, sub, after, state: 'running', started: performance.now(), last: null, rate: 0, p: null };
+    S.job = { id, req, title, sub, after, state: 'running', started: S.batch ? S.batch.started : performance.now(), last: null, rate: 0, p: null };
     drawJob();
   } catch (e) {
+    if (S.batch) {
+      S.batch.results.push({ name: baseName(req.archive), state: 'failed', message: String(e).replace(/^Error:\s*/, '') });
+      S.batch.i++;
+      return nextInBatch();
+    }
     message('Cannot start', String(e));
   }
 }
@@ -718,6 +791,7 @@ function onJob(p) {
     j.state = p.state;
     j.message = p.message;
     j.output = p.output;
+    if (S.batch && !j.closeAfter) return batchStep(j);
     drawJob();
   }
 }
@@ -764,10 +838,10 @@ function drawJob() {
   if (j.closeAfter) return invoke('close_window');
   invoke('set_title', { title: 'S-ZIP' });
   const mark = j.state === 'done' ? `<div class="mark ok">${I.check}</div>` : j.state === 'stopped' ? `<div class="mark stop">${I.stop}</div>` : `<div class="mark no">${I.close}</div>`;
-  const head = j.state === 'done' ? 'Done' : j.state === 'stopped' ? 'Stopped' : 'Failed';
+  const head = j.head || (j.state === 'done' ? 'Done' : j.state === 'stopped' ? 'Stopped' : 'Failed');
   const secs = (performance.now() - j.started) / 1000;
   const html = `<header><h2>${esc(j.title)}</h2><p>${head} in ${duration(secs)}</p></header>
-    ${j.message ? `<div class="body"><div class="result">${mark}<pre>${esc(plainText(j.message))}</pre></div></div>` : ''}
+    ${j.message ? `<div class="body"><div class="result">${mark}<pre>${esc(j.raw ? j.message : plainText(j.message))}</pre></div></div>` : ''}
     <footer>
       ${j.req.kind === 'pack' && j.state === 'done' && !full ? `<button class="btn" id="jOpenNew">${I.open}Open the archive</button>` : ''}
       <button class="btn primary" id="jOk">${full ? 'Close' : 'Done'}</button></footer>`;
@@ -838,6 +912,10 @@ function updateJob() {
   if (p.totalParts > 1 && $('#jPartsRow')) {
     $('#jPartsRow').hidden = false;
     set('jParts', `${count(Math.min(p.doneParts, p.totalParts))} / ${count(p.totalParts)}`);
+  }
+  if (S.batch && $('#jPartsRow')) {
+    $('#jPartsRow').hidden = false;
+    set('jParts', `${count(S.batch.i + 1)} / ${count(S.batch.paths.length)}`);
   }
   if (j.req.kind === 'pack') {
     set('jPacked', bytes(p.packed || 0));
