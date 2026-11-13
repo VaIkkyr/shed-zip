@@ -171,6 +171,7 @@ pub struct Entry {
     pub data_start: u64,
     pub span_end: u64,
     pub parts: Vec<String>,
+    pub password: Option<std::sync::Arc<str>>,
 }
 
 #[derive(Clone, Debug)]
@@ -312,6 +313,7 @@ pub fn parse_central(cd: &[u8], count: u64) -> Result<Vec<Entry>> {
             data_start: 0,
             span_end: 0,
             parts: Vec::new(),
+            password: None,
         });
         p = end;
     }

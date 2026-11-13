@@ -279,6 +279,10 @@ pub struct Report {
 }
 
 pub fn inspect(archive: &Path, out: &Path, keep_specs: &[String]) -> Result<Report> {
+    inspect_pw(archive, out, keep_specs, None)
+}
+
+pub fn inspect_pw(archive: &Path, out: &Path, keep_specs: &[String], password: Option<&str>) -> Result<Report> {
     let archive = std::path::absolute(archive)?;
     let out = std::path::absolute(out)?;
     let peek = journal::peek(&journal::paths(&out));
@@ -287,6 +291,7 @@ pub fn inspect(archive: &Path, out: &Path, keep_specs: &[String]) -> Result<Repo
     let mut index = read_index(&f, size)?;
     let mut problems = check_entries(&mut index.entries);
     problems.extend(check_layout(&f, &mut index));
+    crate::zipcrypt::unlock(&f, &mut index.entries, &mut problems, password)?;
     let (running_keep, running_archive) = match &peek {
         Peek::Running { keep, archive: a, .. } => (Some(keep.clone()), Some(a.clone())),
         _ => (None, None),

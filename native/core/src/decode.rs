@@ -199,6 +199,9 @@ impl Read for Verified<'_> {
 }
 
 pub fn reader<'a>(file: &'a File, e: &'a Entry) -> Result<Box<dyn Read + 'a>> {
+    if crate::zipcrypt::encrypted(e) {
+        return Err(err(format!("\"{}\" is password protected, which does not open as a folder yet", e.name)));
+    }
     let inner: Box<dyn Read + 'a> = if e.packed == 0 {
         Box::new(std::io::empty())
     } else {
@@ -263,7 +266,7 @@ fn frame_len(b: &[u8]) -> Option<usize> {
 }
 
 pub fn splits_into_frames(file: &File, e: &Entry) -> bool {
-    if e.method != ZSTD || e.packed < SPLIT_MIN {
+    if e.method != ZSTD || e.packed < SPLIT_MIN || crate::zipcrypt::encrypted(e) {
         return false;
     }
     let mut head = [0u8; 18];
@@ -342,7 +345,48 @@ pub fn decode_frames_to(file: &File, e: &Entry, out: &File, first_write: &dyn Fn
     check(e, out_at, crc.finalize())
 }
 
+fn decode_locked(file: &File, e: &Entry, out: &mut dyn Write, buf: &mut [u8]) -> Result<()> {
+    let pw = e.password.as_deref().ok_or_else(|| err(format!("\"{}\" {}", e.name, crate::rar::NEEDS_PASSWORD)))?;
+    let range = BufReader::with_capacity(STREAM_BUF, RangeReader::new(file, e.data_start, e.packed));
+    let mut d = crate::zipcrypt::open(range, e, pw).map_err(|x| err(x.to_string()))?;
+    let (mut total, mut crc) = (0u64, crc32fast::Hasher::new());
+    {
+        let mut src: Box<dyn Read + '_> = match crate::zipcrypt::inner_method(e) {
+            STORED => Box::new(&mut d),
+            DEFLATE => Box::new(flate2::read::DeflateDecoder::new(&mut d)),
+            ZSTD => {
+                let mut z = zstd::stream::read::Decoder::new(&mut d)?;
+                z.window_log_max(31)?;
+                Box::new(z)
+            }
+            m => return Err(err(format!("\"{}\" is compressed with {}, which this version cannot read", e.name, method_name(m)))),
+        };
+        loop {
+            let n = match src.read(buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(x) if x.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(x) => return Err(damaged(e, x)),
+            };
+            total += n as u64;
+            if total > e.size {
+                return Err(too_big(e));
+            }
+            crc.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+        }
+    }
+    std::io::copy(&mut d, &mut std::io::sink()).map_err(|x| damaged(e, x))?;
+    if crate::zipcrypt::skips_crc(e) {
+        return check(e, total, e.crc);
+    }
+    check(e, total, crc.finalize())
+}
+
 pub fn decode_to(file: &File, e: &Entry, out: &mut dyn Write, s: &mut Scratch) -> Result<()> {
+    if crate::zipcrypt::encrypted(e) {
+        return decode_locked(file, e, out, &mut s.stream);
+    }
     if e.packed == 0 {
         return check(e, 0, 0);
     }

@@ -59,11 +59,16 @@ pub struct Opened {
 }
 
 pub fn open(archive: &Path) -> Result<Opened> {
+    open_pw(archive, None)
+}
+
+pub fn open_pw(archive: &Path, password: Option<&str>) -> Result<Opened> {
     let file = File::open(archive)?;
     let size = file.metadata()?.len();
     let mut index = read_index(&file, size)?;
     let mut problems = check_entries(&mut index.entries);
     problems.extend(check_layout(&file, &mut index));
+    crate::zipcrypt::unlock(&file, &mut index.entries, &mut problems, password)?;
     Ok(Opened { index, problems })
 }
 
@@ -97,7 +102,7 @@ pub fn test(archive: &Path, o: &Opened, threads: usize, progress: &Progress, sto
         .map(|p| format!("{}: {}", p.name, p.error))
         .collect();
     let files = biggest_first(
-        o.index.entries.iter().filter(|e| !e.is_dir && e.data_start > 0 && supported(e.method) && e.flags & 1 == 0),
+        o.index.entries.iter().filter(|e| !e.is_dir && e.data_start > 0 && supported(crate::zipcrypt::inner_method(e)) && (!crate::zipcrypt::encrypted(e) || e.password.is_some())),
     );
     let found: Vec<String> = pool(threads)?.install(|| {
         files

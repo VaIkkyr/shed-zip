@@ -216,7 +216,7 @@ fn plan_extract(archive: String, out: String, keep: Vec<String>, password: Optio
         }
         any::Kind::Zip => {}
     }
-    let r = plan::inspect(&archive, &out, &keep).map_err(|e| e.0)?;
+    let r = plan::inspect_pw(&archive, &out, &keep, password.as_deref()).map_err(|e| e.0)?;
     Ok(json!({
         "fits": r.fits,
         "ready": r.fits && r.problems.is_empty(),

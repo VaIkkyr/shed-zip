@@ -19,6 +19,7 @@ pub mod sevenz;
 pub mod stream;
 pub mod wintime;
 pub mod zblock;
+pub mod zipcrypt;
 pub mod zipwrite;
 
 use std::fmt;

@@ -121,8 +121,14 @@ pub fn check_entries(entries: &mut [Entry]) -> Vec<Problem> {
             Err(why) => problems.push(Problem::new("name", &e.name, why)),
             Ok(parts) => e.parts = parts,
         }
-        if e.flags & 1 != 0 || e.method == 99 {
-            problems.push(Problem::new("encrypted", &e.name, "is encrypted (password protected)"));
+        if crate::zipcrypt::encrypted(e) {
+            if !problems.iter().any(|p: &Problem| p.kind == "encrypted") {
+                problems.push(Problem::new("encrypted", &e.name, crate::rar::NEEDS_PASSWORD));
+            }
+            let m = crate::zipcrypt::inner_method(e);
+            if !supported(m) {
+                problems.push(Problem::new("method", &e.name, &format!("is compressed with {}, which this version cannot read", method_name(m))));
+            }
         } else if !supported(e.method) {
             problems.push(Problem::new("method", &e.name, &format!("is compressed with {}, which this version cannot read", method_name(e.method))));
         } else if e.method == 0 && e.packed != e.size {

@@ -110,7 +110,7 @@ pub fn needs_password(e: &str) -> bool {
 pub fn open_with(path: &Path, password: Option<&str>) -> Result<Opened> {
     let path = &start_of(path);
     Ok(match kind_of(path)? {
-        Kind::Zip => Opened::Zip(extract::open(path)?),
+        Kind::Zip => Opened::Zip(extract::open_pw(path, password)?),
         Kind::SevenZ => Opened::SevenZ(sevenz::open_pw(path, password)?),
         Kind::Rar => Opened::Rar(rar::open_pw(path, password)?),
         Kind::Fast => Opened::Fast(fast::open(path)?),

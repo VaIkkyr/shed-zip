@@ -27,7 +27,7 @@ const HELP: &str = "Shed-Zip (S-Zip) native: extract a zip or 7z while it shrink
                          (compress in place: needs only a little free space)
       --sources-list <file>  more files or folders to add, one per line
       folder  adds the folder itself;  folder\\*  adds what is in it
-      --password <p>     the password of an encrypted RAR or 7z
+      --password <p>     the password of an encrypted zip, 7z or RAR
       --threads <n>      worker threads (test and a: every core; extract and x: half)
 
 Everything is extracted. Kept files also stay in the archive, which then
@@ -616,7 +616,7 @@ fn run() -> Result<i32> {
                 Ok(1)
             }
         },
-        "plan" => match plan::inspect(&archive, &out, &args.keep) {
+        "plan" => match plan::inspect_pw(&archive, &out, &args.keep, args.password.as_deref()) {
             Ok(r) => {
                 println!("{}", plan::format_plan(&r));
                 Ok(if r.problems.is_empty() && r.fits { 0 } else { 2 })

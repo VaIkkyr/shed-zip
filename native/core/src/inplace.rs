@@ -103,7 +103,7 @@ pub fn extract(archive: &Path, out: &Path, o: &Options) -> Result<Done, Fail> {
             s
         }
         None => {
-            let report = plan::inspect(&archive, &out, &o.keep)?;
+            let report = plan::inspect_pw(&archive, &out, &o.keep, o.password)?;
             if !report.problems.is_empty() {
                 return Err(refused("the archive cannot be extracted safely", report));
             }
@@ -121,6 +121,13 @@ pub fn extract(archive: &Path, out: &Path, o: &Options) -> Result<Done, Fail> {
             journal::create(&jp, &archive, &report.index, &report.keep_names)?
         }
     };
+    let mut state = state;
+    if let Some(pw) = o.password.filter(|p| !p.is_empty()) {
+        let pw: std::sync::Arc<str> = pw.into();
+        for e in state.entries.iter_mut().filter(|e| crate::zipcrypt::encrypted(e)) {
+            e.password = Some(pw.clone());
+        }
+    }
     run(&archive, &out, &jp, state, o, resumed)
 }
 

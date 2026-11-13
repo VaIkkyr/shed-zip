@@ -26,7 +26,7 @@ pub fn chunk() -> u64 {
 }
 
 pub fn streamable(e: &Entry) -> bool {
-    !e.is_dir && matches!(e.method, STORED | ZSTD | DEFLATE)
+    !e.is_dir && matches!(e.method, STORED | ZSTD | DEFLATE) && !crate::zipcrypt::encrypted(e)
 }
 
 pub fn need(e: &Entry, held: u64) -> u64 {
