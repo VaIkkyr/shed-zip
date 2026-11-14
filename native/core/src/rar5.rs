@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io;
 use std::os::windows::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
 
 const SIG: &[u8] = b"Rar!\x1a\x07\x01\x00";
 const NC: usize = 306;
@@ -286,23 +287,99 @@ impl Bits<'_> {
     fn at(&self) -> u64 {
         self.base + self.addr as u64
     }
+    fn skip_to(&mut self, p: u64) -> io::Result<()> {
+        if p >= self.base && p <= self.base + self.have as u64 {
+            self.addr = (p - self.base) as usize;
+        } else {
+            self.base = p;
+            self.have = 0;
+            self.addr = 0;
+            self.buf[..64].fill(0);
+        }
+        self.bit = 0;
+        self.fill()
+    }
+    fn span(&self, a0: u64, a1: u64) -> io::Result<Vec<u8>> {
+        let n = (a1 - a0) as usize;
+        let mut v = vec![0u8; n + 64];
+        if a0 >= self.base && a1 <= self.base + self.have as u64 {
+            let s = (a0 - self.base) as usize;
+            v[..n].copy_from_slice(&self.buf[s..s + n]);
+        } else {
+            let want = (n as u64).min((self.end - self.from).saturating_sub(a0)) as usize;
+            read_at(self.f, &mut v[..want], self.from + a0)?;
+        }
+        Ok(v)
+    }
+}
+
+impl Rd for Bits<'_> {
+    #[inline(always)]
+    fn bytes(&self) -> &[u8] {
+        &self.buf
+    }
+    #[inline(always)]
+    fn pos(&self) -> (usize, u32) {
+        (self.addr, self.bit)
+    }
+    #[inline(always)]
+    fn seek(&mut self, addr: usize, bit: u32) {
+        self.addr = addr;
+        self.bit = bit;
+    }
+}
+
+struct Mem<'a> {
+    buf: &'a [u8],
+    addr: usize,
+    bit: u32,
+}
+
+impl Rd for Mem<'_> {
+    #[inline(always)]
+    fn bytes(&self) -> &[u8] {
+        self.buf
+    }
+    #[inline(always)]
+    fn pos(&self) -> (usize, u32) {
+        (self.addr, self.bit)
+    }
+    #[inline(always)]
+    fn seek(&mut self, addr: usize, bit: u32) {
+        self.addr = addr;
+        self.bit = bit;
+    }
+}
+
+trait Rd {
+    fn bytes(&self) -> &[u8];
+    fn pos(&self) -> (usize, u32);
+    fn seek(&mut self, addr: usize, bit: u32);
+    #[inline(always)]
     fn get(&self) -> u32 {
-        let b = &self.buf[self.addr..];
-        ((((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32) >> (8 - self.bit)) & 0xffff
+        let (a, bit) = self.pos();
+        let b = &self.bytes()[a..a + 3];
+        ((((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32) >> (8 - bit)) & 0xffff
     }
+    #[inline(always)]
     fn get32(&self) -> u32 {
-        let b = &self.buf[self.addr..];
-        (u32::from_be_bytes([b[0], b[1], b[2], b[3]]) << self.bit) | ((b[4] as u32) >> (8 - self.bit))
+        let (a, bit) = self.pos();
+        let b = &self.bytes()[a..a + 5];
+        (u32::from_be_bytes([b[0], b[1], b[2], b[3]]) << bit) | ((b[4] as u32) >> (8 - bit))
     }
+    #[inline(always)]
     fn get64(&self) -> u64 {
-        let b = &self.buf[self.addr..];
-        (u64::from_be_bytes(b[..8].try_into().unwrap()) << self.bit) | ((b[8] as u64) >> (8 - self.bit))
+        let (a, bit) = self.pos();
+        let b = &self.bytes()[a..a + 9];
+        (u64::from_be_bytes(b[..8].try_into().unwrap()) << bit) | ((b[8] as u64) >> (8 - bit))
     }
+    #[inline(always)]
     fn add(&mut self, n: u32) {
-        let n = n + self.bit;
-        self.addr += (n >> 3) as usize;
-        self.bit = n & 7;
+        let (a, bit) = self.pos();
+        let n = n + bit;
+        self.seek(a + (n >> 3) as usize, n & 7);
     }
+    #[inline(always)]
     fn decode(&mut self, t: &Table) -> usize {
         let field = self.get() & 0xfffe;
         if field < t.len[t.qbits as usize] {
@@ -354,8 +431,9 @@ pub struct Decoder {
     reset_at: u64,
     old: [u64; 4],
     last_len: u32,
-    tables: Option<Tables>,
+    tables: Option<Arc<Tables>>,
     ver7: bool,
+    mask: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -420,8 +498,9 @@ impl Decoder {
         d.old = [n(3), n(4), n(5), n(6)];
         d.last_len = last_len;
         d.ver7 = ver7;
+        d.set_mask();
         if rl > 0 {
-            d.tables = Some(build(raw, if ver7 { DCX } else { DCB }));
+            d.tables = Some(Arc::new(build(raw, if ver7 { DCX } else { DCB })));
         }
         Ok(d)
     }
@@ -458,7 +537,7 @@ impl Default for Decoder {
 
 impl Decoder {
     pub fn new() -> Decoder {
-        Decoder { window: Vec::new(), total: 0, reset_at: 0, old: [u64::MAX; 4], last_len: 0, tables: None, ver7: false }
+        Decoder { window: Vec::new(), total: 0, reset_at: 0, old: [u64::MAX; 4], last_len: 0, tables: None, ver7: false, mask: 0 }
     }
 
     fn reset(&mut self, window: u64) -> Result<()> {
@@ -471,6 +550,7 @@ impl Decoder {
             self.window.try_reserve_exact(w as usize).map_err(|_| err("not enough memory for the RAR dictionary"))?;
             self.window.resize(w as usize, 0);
         }
+        self.set_mask();
         self.reset_at = self.total;
         self.old = [u64::MAX; 4];
         self.last_len = 0;
@@ -482,9 +562,19 @@ impl Decoder {
         self.window.len() as u64
     }
 
-    fn put_byte(&mut self, b: u8) {
+    #[inline(always)]
+    fn wrap(&self, a: u64) -> usize {
+        (if self.mask != 0 { a & self.mask } else { a % self.w() }) as usize
+    }
+
+    fn set_mask(&mut self) {
         let w = self.w();
-        self.window[(self.total % w) as usize] = b;
+        self.mask = if w.is_power_of_two() { w - 1 } else { 0 };
+    }
+
+    fn put_byte(&mut self, b: u8) {
+        let i = self.wrap(self.total);
+        self.window[i] = b;
         self.total += 1;
     }
 
@@ -496,8 +586,8 @@ impl Decoder {
             }
             return;
         }
-        let mut src = ((self.total - dist) % w) as usize;
-        let mut dst = (self.total % w) as usize;
+        let mut src = self.wrap(self.total - dist);
+        let mut dst = self.wrap(self.total);
         let wl = w as usize;
         let l = len as usize;
         if src + l <= wl && dst + l <= wl && (dist as usize >= l) {
@@ -570,6 +660,12 @@ impl Decoder {
     }
 
     pub fn unpack_at(&mut self, f: &File, e: &Entry, sink: &mut dyn Sink, from: Option<Inside>, every: u64, safe: &mut dyn FnMut(&Decoder, Inside) -> Result<()>) -> Result<()> {
+        let mut pipe = Pipe::new(f, std::slice::from_ref(e), 0, from, self)?;
+        self.unpack_piped(&mut pipe, 0, e, sink, from, every, safe)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn unpack_piped(&mut self, pipe: &mut Pipe, k: usize, e: &Entry, sink: &mut dyn Sink, from: Option<Inside>, every: u64, safe: &mut dyn FnMut(&Decoder, Inside) -> Result<()>) -> Result<()> {
         if from.is_none() && (!e.solid || self.window.is_empty()) {
             self.reset(e.window)?;
         }
@@ -578,139 +674,94 @@ impl Decoder {
         let done = from.map(|i| i.done).unwrap_or(0);
         let file_start = self.total - done;
         let mut out = Out { sink, file_start, size: e.size, done };
-        let mut inp = Bits { f, from: e.data_start, end: e.data_start + e.packed, buf: vec![0u8; INBUF + 64], base: start_at, have: 0, addr: 0, bit: 0 };
-        inp.fill()?;
         let mut filters: Vec<Filter> = Vec::new();
         let mut written = self.total;
         let mut last_safe = start_at;
-        let damaged = |why: &str| err(format!("\"{}\" is damaged ({why})", e.name));
-        let (mut bstart, mut bsize, mut bbits, mut last) = self.block(&mut inp).ok_or_else(|| damaged("a block header is broken"))?;
-        if self.tables.is_none() {
-            return Err(damaged("it has no Huffman tables"));
-        }
+        let thr = (self.w() / 2).min(UNPACK_WRITE);
         loop {
-            inp.fill()?;
-            let at = inp.at();
-            if at > bstart + bsize - 1 || (at == bstart + bsize - 1 && inp.bit >= bbits) || bsize == 0 {
-                if last {
-                    break;
-                }
-                let edge = at + if inp.bit > 0 { 1 } else { 0 };
-                if edge >= last_safe.saturating_add(every) {
+            let b = pipe.next()?;
+            if b.entry != k {
+                return Err(err(format!("\"{}\" is damaged (its blocks are out of step)", e.name)));
+            }
+            let mut li = 0usize;
+            for c in &b.cmds {
+                if self.total - written >= thr {
                     self.flush(&mut written, &mut filters, &mut out)?;
-                    if filters.is_empty() {
-                        safe(self, Inside { at: edge, done: out.done })?;
-                        last_safe = edge;
-                    }
                 }
-                let b = self.block(&mut inp).ok_or_else(|| damaged("a block header is broken"))?;
-                (bstart, bsize, bbits, last) = b;
-                continue;
-            }
-            if at >= e.packed + 8 {
-                return Err(damaged("its compressed data runs past its end"));
-            }
-            if self.total - written >= (self.w() / 2).min(UNPACK_WRITE) {
-                self.flush(&mut written, &mut filters, &mut out)?;
-            }
-            let t = self.tables.as_ref().unwrap();
-            let slot = inp.decode(&t.ld);
-            if slot < 256 {
-                self.put_byte(slot as u8);
-                continue;
-            }
-            if slot >= 262 {
-                let mut len = slot_len(&mut inp, (slot - 262) as u32);
-                let ds = inp.decode(&self.tables.as_ref().unwrap().dd) as u32;
-                let mut dist: u64 = 1;
-                let dbits;
-                if ds < 4 {
-                    dbits = 0;
-                    dist += ds as u64;
-                } else {
-                    dbits = ds / 2 - 1;
-                    dist += ((2 | (ds & 1)) as u64) << dbits;
-                }
-                if dbits > 0 {
-                    if dbits >= 4 {
-                        if dbits > 4 {
-                            if dbits > 36 {
-                                dist += (inp.get64() >> (68 - dbits)) << 4;
-                            } else {
-                                dist += ((inp.get32() as u64) >> (36 - dbits)) << 4;
+                match *c {
+                    Cmd::Lits(n) => {
+                        let mut n = n as usize;
+                        while n > 0 {
+                            if self.total - written >= thr {
+                                self.flush(&mut written, &mut filters, &mut out)?;
                             }
-                            inp.add(dbits - 4);
-                        }
-                        dist += inp.decode(&self.tables.as_ref().unwrap().ldd) as u64;
-                    } else {
-                        dist += (inp.get() >> (16 - dbits)) as u64;
-                        inp.add(dbits);
-                    }
-                }
-                if dist > 0x100 {
-                    len += 1;
-                    if dist > 0x2000 {
-                        len += 1;
-                        if dist > 0x40000 {
-                            len += 1;
+                            let m = n.min(thr as usize);
+                            self.put_lits(&b.lits[li..li + m]);
+                            li += m;
+                            n -= m;
                         }
                     }
-                }
-                self.old = [dist, self.old[0], self.old[1], self.old[2]];
-                self.last_len = len;
-                self.copy(len, dist);
-                continue;
-            }
-            if slot == 256 {
-                let start = filter_data(&mut inp) as u64;
-                let mut len = filter_data(&mut inp) as u64;
-                if len > MAX_FILTER {
-                    len = 0;
-                }
-                let ty = inp.get() >> 13;
-                inp.add(3);
-                let kind = match ty {
-                    0 => {
-                        let ch = (inp.get() >> 11) + 1;
-                        inp.add(5);
-                        Some(Kind::Delta(ch))
+                    Cmd::Match(len, dist) => {
+                        self.old = [dist, self.old[0], self.old[1], self.old[2]];
+                        self.last_len = len;
+                        self.copy(len, dist);
                     }
-                    1 => Some(Kind::E8),
-                    2 => Some(Kind::E8E9),
-                    3 => Some(Kind::Arm),
-                    _ => None,
-                };
-                if let (Some(kind), true) = (kind, len > 0) {
-                    filters.push(Filter { start: self.total + start, len, kind });
-                    filters.sort_by_key(|f| f.start);
+                    Cmd::Rep(n, len) => {
+                        let n = n as usize;
+                        let dist = self.old[n];
+                        for i in (1..=n).rev() {
+                            self.old[i] = self.old[i - 1];
+                        }
+                        self.old[0] = dist;
+                        self.last_len = len;
+                        self.copy(len, dist);
+                    }
+                    Cmd::Last => {
+                        if self.last_len != 0 {
+                            let d = self.old[0];
+                            self.copy(self.last_len, d);
+                        }
+                    }
+                    Cmd::Filter(start, len, kind) => {
+                        filters.push(Filter { start: self.total + start, len, kind });
+                        filters.sort_by_key(|f| f.start);
+                    }
                 }
-                continue;
             }
-            if slot == 257 {
-                if self.last_len != 0 {
-                    let d = self.old[0];
-                    self.copy(self.last_len, d);
+            self.tables = Some(b.tables);
+            if b.last {
+                break;
+            }
+            if b.edge >= last_safe.saturating_add(every) {
+                self.flush(&mut written, &mut filters, &mut out)?;
+                if filters.is_empty() {
+                    safe(self, Inside { at: b.edge, done: out.done })?;
+                    last_safe = b.edge;
                 }
-                continue;
             }
-            let n = slot - 258;
-            let dist = self.old[n];
-            for i in (1..=n).rev() {
-                self.old[i] = self.old[i - 1];
-            }
-            self.old[0] = dist;
-            let ls = inp.decode(&self.tables.as_ref().unwrap().rd) as u32;
-            let len = slot_len(&mut inp, ls);
-            self.last_len = len;
-            self.copy(len, dist);
         }
         self.flush(&mut written, &mut filters, &mut out)?;
         if out.done < e.size && e.size != u64::MAX {
-            return Err(damaged("it unpacks to less than its size"));
+            return Err(err(format!("\"{}\" is damaged (it unpacks to less than its size)", e.name)));
         }
         Ok(())
     }
 
+    fn put_lits(&mut self, s: &[u8]) {
+        let i = self.wrap(self.total);
+        let first = s.len().min(self.window.len() - i);
+        self.window[i..i + first].copy_from_slice(&s[..first]);
+        self.window[..s.len() - first].copy_from_slice(&s[first..]);
+        self.total += s.len() as u64;
+    }
+}
+
+struct Parser {
+    tables: Option<Arc<Tables>>,
+    ver7: bool,
+}
+
+impl Parser {
     fn block(&mut self, inp: &mut Bits) -> Option<(u64, u64, u32, bool)> {
         inp.fill().ok()?;
         let pad = (8 - inp.bit) & 7;
@@ -814,10 +865,247 @@ impl Decoder {
                 }
             }
         }
-        self.tables = Some(build(tab, dcodes));
+        self.tables = Some(Arc::new(build(tab, dcodes)));
         Some(())
     }
 }
+
+#[derive(Clone, Copy)]
+enum Cmd {
+    Lits(u32),
+    Match(u32, u64),
+    Rep(u8, u32),
+    Last,
+    Filter(u64, u64, Kind),
+}
+
+struct Raw {
+    entry: usize,
+    edge: u64,
+    last: bool,
+    tables: Arc<Tables>,
+    bytes: Vec<u8>,
+    bit: u32,
+    end: i64,
+    bbits: u32,
+}
+
+pub struct Blk {
+    entry: usize,
+    edge: u64,
+    last: bool,
+    tables: Arc<Tables>,
+    lits: Vec<u8>,
+    cmds: Vec<Cmd>,
+}
+
+fn decode_block(r: Raw) -> Blk {
+    let t = &*r.tables;
+    let mut inp = Mem { buf: &r.bytes, addr: 0, bit: r.bit };
+    let mut lits = Vec::with_capacity(r.bytes.len() * 2);
+    let mut cmds = Vec::with_capacity(r.bytes.len() / 2);
+    let mut run = 0u32;
+    let limit = r.bytes.len().saturating_sub(16);
+    loop {
+        let a = inp.addr as i64;
+        if a > r.end || (a == r.end && inp.bit >= r.bbits) || inp.addr >= limit {
+            break;
+        }
+        let slot = inp.decode(&t.ld);
+        if slot < 256 {
+            lits.push(slot as u8);
+            run += 1;
+            continue;
+        }
+        if run > 0 {
+            cmds.push(Cmd::Lits(run));
+            run = 0;
+        }
+        if slot >= 262 {
+            let mut len = slot_len(&mut inp, (slot - 262) as u32);
+            let ds = inp.decode(&t.dd) as u32;
+            let mut dist: u64 = 1;
+            let dbits;
+            if ds < 4 {
+                dbits = 0;
+                dist += ds as u64;
+            } else {
+                dbits = ds / 2 - 1;
+                dist += ((2 | (ds & 1)) as u64) << dbits;
+            }
+            if dbits > 0 {
+                if dbits >= 4 {
+                    if dbits > 4 {
+                        if dbits > 36 {
+                            dist += (inp.get64() >> (68 - dbits)) << 4;
+                        } else {
+                            dist += ((inp.get32() as u64) >> (36 - dbits)) << 4;
+                        }
+                        inp.add(dbits - 4);
+                    }
+                    dist += inp.decode(&t.ldd) as u64;
+                } else {
+                    dist += (inp.get() >> (16 - dbits)) as u64;
+                    inp.add(dbits);
+                }
+            }
+            if dist > 0x100 {
+                len += 1;
+                if dist > 0x2000 {
+                    len += 1;
+                    if dist > 0x40000 {
+                        len += 1;
+                    }
+                }
+            }
+            cmds.push(Cmd::Match(len, dist));
+            continue;
+        }
+        if slot == 256 {
+            let start = filter_data(&mut inp) as u64;
+            let mut len = filter_data(&mut inp) as u64;
+            if len > MAX_FILTER {
+                len = 0;
+            }
+            let ty = inp.get() >> 13;
+            inp.add(3);
+            let kind = match ty {
+                0 => {
+                    let ch = (inp.get() >> 11) + 1;
+                    inp.add(5);
+                    Some(Kind::Delta(ch))
+                }
+                1 => Some(Kind::E8),
+                2 => Some(Kind::E8E9),
+                3 => Some(Kind::Arm),
+                _ => None,
+            };
+            if let (Some(kind), true) = (kind, len > 0) {
+                cmds.push(Cmd::Filter(start, len, kind));
+            }
+            continue;
+        }
+        if slot == 257 {
+            cmds.push(Cmd::Last);
+            continue;
+        }
+        let n = slot - 258;
+        let ls = inp.decode(&t.rd) as u32;
+        let len = slot_len(&mut inp, ls);
+        cmds.push(Cmd::Rep(n as u8, len));
+    }
+    if run > 0 {
+        cmds.push(Cmd::Lits(run));
+    }
+    Blk { entry: r.entry, edge: r.edge, last: r.last, tables: r.tables, lits, cmds }
+}
+
+const BATCH_BYTES: u64 = 8 << 20;
+const BATCH_BLOCKS: usize = 256;
+
+pub struct Pipe {
+    rx: Option<std::sync::mpsc::Receiver<Result<Vec<Blk>>>>,
+    have: std::collections::VecDeque<Blk>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Pipe {
+    pub fn new(f: &File, entries: &[Entry], k: usize, from: Option<Inside>, d: &Decoder) -> Result<Pipe> {
+        let f = f.try_clone()?;
+        let entries = entries.to_vec();
+        let tables = d.tables.clone();
+        let fresh = d.window.is_empty();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<Blk>>>(2);
+        let worker = std::thread::spawn(move || {
+            if let Err(e) = parse_all(&f, &entries, k, from, tables, fresh, &tx) {
+                let _ = tx.send(Err(e));
+            }
+        });
+        Ok(Pipe { rx: Some(rx), have: std::collections::VecDeque::new(), worker: Some(worker) })
+    }
+
+    fn next(&mut self) -> Result<Blk> {
+        loop {
+            if let Some(b) = self.have.pop_front() {
+                return Ok(b);
+            }
+            match self.rx.as_ref().unwrap().recv() {
+                Ok(Ok(v)) => self.have.extend(v),
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(err("the RAR data ended early")),
+            }
+        }
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        self.rx = None;
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+fn send(batch: &mut Vec<Raw>, tx: &std::sync::mpsc::SyncSender<Result<Vec<Blk>>>) -> bool {
+    use rayon::prelude::*;
+    let v: Vec<Blk> = std::mem::take(batch).into_par_iter().map(decode_block).collect();
+    tx.send(Ok(v)).is_ok()
+}
+
+fn parse_all(f: &File, entries: &[Entry], k: usize, from: Option<Inside>, tables: Option<Arc<Tables>>, fresh: bool, tx: &std::sync::mpsc::SyncSender<Result<Vec<Blk>>>) -> Result<()> {
+    let mut p = Parser { tables, ver7: false };
+    let mut fresh = fresh;
+    let mut batch: Vec<Raw> = Vec::new();
+    let mut bytes = 0u64;
+    let mut buf = vec![0u8; INBUF + 64];
+    for (idx, e) in entries.iter().enumerate().skip(k) {
+        if e.is_dir || e.method == 0 {
+            continue;
+        }
+        let resume = idx == k && from.is_some();
+        if !resume && (!e.solid || fresh) {
+            p.tables = None;
+        }
+        fresh = false;
+        p.ver7 = e.ver7;
+        let damaged = |why: &str| err(format!("\"{}\" is damaged ({why})", e.name));
+        let start_at = if resume { from.unwrap().at } else { 0 };
+        let mut inp = Bits { f, from: e.data_start, end: e.data_start + e.packed, buf: std::mem::take(&mut buf), base: start_at, have: 0, addr: 0, bit: 0 };
+        inp.buf[..64].fill(0);
+        inp.fill()?;
+        loop {
+            let (bstart, bsize, bbits, last) = p.block(&mut inp).ok_or_else(|| damaged("a block header is broken"))?;
+            let tables = p.tables.clone().ok_or_else(|| damaged("it has no Huffman tables"))?;
+            let a0 = inp.at();
+            let a1 = bstart + bsize;
+            if a1 > e.packed + 8 {
+                return Err(damaged("its compressed data runs past its end"));
+            }
+            let next = a1.max(a0 + (inp.bit > 0) as u64);
+            let raw = if a1 > a0 { inp.span(a0, a1)? } else { vec![0u8; 64] };
+            let end = (bstart + bsize) as i64 - 1 - a0 as i64;
+            batch.push(Raw { entry: idx, edge: next, last, tables, bytes: raw, bit: inp.bit, end, bbits });
+            bytes += a1.saturating_sub(a0);
+            if bytes >= BATCH_BYTES || batch.len() >= BATCH_BLOCKS {
+                if !send(&mut batch, tx) {
+                    return Ok(());
+                }
+                bytes = 0;
+            }
+            if last {
+                break;
+            }
+            inp.skip_to(next)?;
+        }
+        buf = std::mem::take(&mut inp.buf);
+    }
+    if !batch.is_empty() {
+        send(&mut batch, tx);
+    }
+    Ok(())
+}
+
 
 const UNPACK_WRITE: u64 = 0x40_0000;
 
@@ -829,7 +1117,7 @@ fn build(raw: Vec<u8>, dcodes: usize) -> Tables {
     Tables { raw, ld, dd, ldd, rd }
 }
 
-fn slot_len(inp: &mut Bits, slot: u32) -> u32 {
+fn slot_len<R: Rd>(inp: &mut R, slot: u32) -> u32 {
     if slot < 8 {
         return 2 + slot;
     }
@@ -840,7 +1128,7 @@ fn slot_len(inp: &mut Bits, slot: u32) -> u32 {
     len
 }
 
-fn filter_data(inp: &mut Bits) -> u32 {
+fn filter_data<R: Rd>(inp: &mut R) -> u32 {
     let n = (inp.get() >> 14) + 1;
     inp.add(2);
     let mut d = 0u32;
@@ -944,6 +1232,7 @@ pub fn extract_all(path: &Path, out: &Path) -> Result<u64> {
     let a = read(path)?;
     let f = File::open(path)?;
     let mut dec = Decoder::new();
+    let mut pipe = Pipe::new(&f, &a.entries, 0, None, &dec)?;
     let (mut n, mut seen) = (0, 0usize);
     let mut k = 0;
     let mut from: Option<Inside> = None;
@@ -978,7 +1267,7 @@ pub fn extract_all(path: &Path, out: &Path) -> Result<u64> {
         let r = if e.method == 0 {
             store(&f, e, &mut s)
         } else {
-            dec.unpack_at(&f, e, &mut s, from.take(), every, &mut |d, i| {
+            dec.unpack_piped(&mut pipe, k, e, &mut s, from.take(), every, &mut |d, i| {
                 seen += 1;
                 if Some(seen) == pause {
                     let mut b = Vec::new();
@@ -993,6 +1282,7 @@ pub fn extract_all(path: &Path, out: &Path) -> Result<u64> {
             drop(s);
             dec = Decoder::load(&mut &b[..])?;
             from = Some(i);
+            pipe = Pipe::new(&f, &a.entries, k, from, &dec)?;
             continue;
         }
         r?;

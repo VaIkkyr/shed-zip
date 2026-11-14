@@ -208,6 +208,69 @@ impl Sink for Live<'_> {
     }
 }
 
+struct Flusher {
+    tx: Option<std::sync::mpsc::Sender<File>>,
+    left: std::sync::Arc<(std::sync::Mutex<(usize, Option<String>)>, std::sync::Condvar)>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+const FLUSHERS: usize = 4;
+
+impl Flusher {
+    fn new() -> Flusher {
+        let (tx, rx) = std::sync::mpsc::channel::<File>();
+        let left = std::sync::Arc::new((std::sync::Mutex::new((0usize, None)), std::sync::Condvar::new()));
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let workers = (0..FLUSHERS)
+            .map(|_| {
+                let l = left.clone();
+                let rx = rx.clone();
+                std::thread::spawn(move || loop {
+                    let next = rx.lock().unwrap().recv();
+                    let Ok(f) = next else { break };
+                    let r = crate::fsx::flush_no_sync(&f);
+                    drop(f);
+                    let mut g = l.0.lock().unwrap();
+                    g.0 -= 1;
+                    if let Err(e) = r {
+                        g.1.get_or_insert(e.to_string());
+                    }
+                    l.1.notify_all();
+                })
+            })
+            .collect();
+        Flusher { tx: Some(tx), left, workers }
+    }
+
+    fn send(&self, f: File) -> Result<()> {
+        self.left.0.lock().unwrap().0 += 1;
+        if self.tx.as_ref().unwrap().send(f).is_err() {
+            return Err(err("the file writer stopped"));
+        }
+        Ok(())
+    }
+
+    fn wait(&self) -> Result<()> {
+        let mut g = self.left.0.lock().unwrap();
+        while g.0 > 0 {
+            g = self.left.1.wait(g).unwrap();
+        }
+        match g.1.take() {
+            Some(e) => Err(err(format!("could not save a file to disk: {e}"))),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Flusher {
+    fn drop(&mut self) {
+        self.tx = None;
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
 fn punch_to(fh: &File, upto: u64) -> Result<()> {
     crate::stream::release(fh, 0, upto)?;
     crash_point("rar5-released", None);
@@ -283,6 +346,8 @@ pub fn extract(archive: &Path, out: &Path, progress: &Progress, stop: &AtomicBoo
     let _ = crate::stream::make_sparse(&fh);
     let chunk = crate::stream::chunk();
     let margin = crate::plan::margin().min(256 << 20);
+    let flusher = Flusher::new();
+    let mut pipe = rar5::Pipe::new(&fh, &entries, k, from, &d)?;
     let mut last_punch = mark.map(|m| entries.get(m.k as usize).map(|e| e.data_start + m.inside.map(|i| i.at).unwrap_or(0)).unwrap_or(0)).unwrap_or(0);
     while k < entries.len() {
         if stop.load(Relaxed) {
@@ -344,13 +409,14 @@ pub fn extract(archive: &Path, out: &Path, progress: &Progress, stop: &AtomicBoo
             let ds = e.data_start;
             let part_ref = &part;
             let mut on_safe = |dd: &Decoder, i: Inside| -> Result<()> {
+                flusher.wait()?;
                 fs::OpenOptions::new().write(true).open(part_ref)?.sync_all()?;
                 crash_point("rar5-part-synced", None);
                 checkpoint(out, &fh, dd, Mark { k: kk, inside: Some(i), state: true }, ds + i.at)?;
                 last_punch = ds + i.at;
                 Ok(())
             };
-            d.unpack_at(&fh, e, &mut live, start_from, chunk, &mut on_safe)?;
+            d.unpack_piped(&mut pipe, k, e, &mut live, start_from, chunk, &mut on_safe)?;
         }
         if p.n != e.size || e.crc.is_some_and(|c| c != p.crc.clone().finalize()) {
             let _ = fs::remove_file(&part);
@@ -359,8 +425,7 @@ pub fn extract(archive: &Path, out: &Path, progress: &Progress, stop: &AtomicBoo
         if let Some(m) = e.mtime.and_then(|v| crate::wintime::system_time(crate::index::Mtime::FileTime(v))) {
             p.f.set_times(fs::FileTimes::new().set_modified(m))?;
         }
-        crate::fsx::flush_no_sync(&p.f)?;
-        drop(p);
+        flusher.send(p.f)?;
         crash_point("written", None);
         rename_retry(&part, &t)?;
         crash_point("kept", None);
@@ -368,10 +433,13 @@ pub fn extract(archive: &Path, out: &Path, progress: &Progress, stop: &AtomicBoo
         k += 1;
         let next = entries.get(k).map(|n| n.data_start).unwrap_or(e.data_start + e.packed);
         if next >= last_punch + chunk && k < entries.len() {
+            flusher.wait()?;
             checkpoint(out, &fh, &d, Mark { k: k as u64, inside: None, state: true }, next)?;
             last_punch = next;
         }
     }
+    flusher.wait()?;
+    drop(flusher);
     drop(fh);
     save_mark(out, &Mark { k: entries.len() as u64, inside: None, state: false })?;
     crash_point("rar5-all-out", None);
