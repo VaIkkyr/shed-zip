@@ -1,6 +1,6 @@
 #define AppName "S-Zip"
 #ifndef AppVersion
-#define AppVersion "0.2.2"
+#define AppVersion "0.2.3"
 #endif
 #define Release "..\native\target\release"
 #define Clsid "{{7E3B1C2A-5D4F-4A8E-9B61-2C0F7D3A9E51}"
