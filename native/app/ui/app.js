@@ -228,7 +228,8 @@ function render() {
       </div></div>`;
     $('#homeOpen').onclick = pickArchive;
     $('#homeNew').onclick = () => showAdd([]);
-    setStatus('');
+    setStatus(S.update ? `<span class="grow"></span><button class="update" id="update">S-Zip ${esc(S.update)} is out. Get it</button>` : '');
+    if (S.update) $('#update').onclick = () => invoke('open_release');
   } else if (S.view === 'archive') {
     renderArchive();
   } else if (S.view === 'new') {
@@ -590,7 +591,7 @@ async function nextInBatch() {
     B.note = '';
     if (B.mode === 'test') return startJob({ kind: 'test', archive: a.path }, `Testing ${a.name}`, a.name);
     if (B.mode === 'x' || a.inPlace === false) {
-      if (B.mode !== 'x') B.note = 'The archive stays: a single RAR cannot be shrunk.';
+      if (B.mode !== 'x') B.note = `The archive stays: ${a.whyNotInPlace || 'it cannot shrink as it goes'}.`;
       return startJob({ kind: 'extract', archive: a.path, out: a.defaultOut }, `Extracting ${a.name}`, a.defaultOut);
     }
     let p;
@@ -709,7 +710,7 @@ function openExtract(mode = null) {
           </label>
           <label class="mode ${freeMode ? 'on' : ''} ${a.inPlace === false ? 'off' : ''}">
             <input type="radio" name="xMode" value="inplace" ${freeMode ? 'checked' : ''} ${a.inPlace === false ? 'disabled' : ''}>
-            <div><b>Extract and free space as it goes</b><span>${a.inPlace === false ? 'Not for RAR: S-Zip reads RAR but may not change it (RAR\'s license), so it cannot shrink one as it goes.' : `The archive is deleted bit by bit as files come out${kept ? `; it keeps the ${count(kept)} ticked file${kept === 1 ? '' : 's'}` : ''}. Stop any time; nothing is lost.`}</span></div>
+            <div><b>Extract and free space as it goes</b><span>${a.inPlace === false ? esc(`Not for this archive: ${a.whyNotInPlace || 'it cannot shrink as it goes'}.`) :`The archive is deleted bit by bit as files come out${kept ? `; it keeps the ${count(kept)} ticked file${kept === 1 ? '' : 's'}` : ''}. Stop any time; nothing is lost.`}</span></div>
             <div class="need">${p ? `needs ${bytes(p.need)} at peak` : ''}<br>${badge(freeOk())}</div>
           </label>
         </div>
@@ -1095,6 +1096,11 @@ new MutationObserver(() => {
   });
   wireDrops();
   render();
+  invoke('check_update').then((v) => {
+    if (!v) return;
+    S.update = v;
+    if (S.view === 'home') render();
+  }).catch(() => {});
   try {
     const st = await invoke('startup');
     if (st.run) {

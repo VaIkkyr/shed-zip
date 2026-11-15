@@ -509,15 +509,18 @@ pub fn has_run(out: &Path) -> bool {
     journal(out).is_file()
 }
 
-pub fn can_free(o: &Opened) -> std::result::Result<(), &'static str> {
-    if !o.multi && crate::stream::volume_can_free(&o.first) && crate::rar5run::why_not(&o.first).is_none() {
+pub fn can_free(o: &Opened) -> std::result::Result<(), String> {
+    if !o.multi || volume_files(&o.first).len() < 2 {
+        if let Some(why) = crate::rar5run::why_not(&o.first) {
+            return Err(format!("{why}, which S-Zip can only extract normally"));
+        }
+        if !crate::stream::volume_can_free(&o.first) {
+            return Err("this drive cannot give space back from inside a file (it needs NTFS)".into());
+        }
         return Ok(());
     }
-    if !o.multi || volume_files(&o.first).len() < 2 {
-        return Err("it is one file: RAR's license forbids changing a RAR, so only a multi-part RAR can free space as it goes, part by part");
-    }
     if o.solid {
-        return Err("it is a solid RAR: each part depends on the one before, so a stopped run could not carry on once a part is gone");
+        return Err("it is a solid RAR: each part depends on the one before, so a stopped run could not carry on once a part is gone".into());
     }
     Ok(())
 }

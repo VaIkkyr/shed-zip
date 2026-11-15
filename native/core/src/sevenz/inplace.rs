@@ -841,14 +841,13 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, opt: &Options<Plan>
         }
         observe_archive(archive);
         let threads = opt.threads;
-        let side = batch.len().min(threads.max(1));
         let live = AtomicU64::new(0);
         let live_n = AtomicUsize::new(0);
         let results: Vec<Res> = std::thread::scope(|s| {
             let (tx, rx) = std::sync::mpsc::channel::<Vec<Res>>();
             let (pool, batch, o, live, live_n) = (&pool, &batch, &o, &live, &live_n);
             s.spawn(move || {
-                let r: Vec<Res> = pool.install(|| batch.par_iter().map(|&k| if stop.load(Relaxed) { Res::Skipped } else { extract_block(archive, o, out, k, block_threads(o, k, side, threads), stop, live, live_n) }).collect());
+                let r: Vec<Res> = pool.install(|| batch.par_iter().map(|&k| if stop.load(Relaxed) { Res::Skipped } else { extract_block(archive, o, out, k, block_threads(o, k, batch, threads), stop, live, live_n) }).collect());
                 let _ = tx.send(r);
             });
             let first = batch.last().and_then(|k| o.folder_items[*k].first()).map(|i| h.items[*i].name.as_str()).unwrap_or("");

@@ -69,14 +69,12 @@ pub fn kind_for_run(archive: &Path, out: &Path) -> Kind {
 pub const FAST_IN_PLACE: &str = "freeing space while extracting is not ready yet for this kind of .szip. Use szip x, which keeps the archive";
 pub fn why_not_in_place(path: &Path, o: &Opened) -> Option<String> {
     match o {
-        Opened::Rar(r) => rar::can_free(r).err().map(str::to_string),
+        Opened::Rar(r) => rar::can_free(r).err(),
         Opened::Fast(_) => Some(FAST_IN_PLACE.to_string()),
         Opened::SevenZ(_) if crate::sets::set_of(path).is_some_and(|s| s.parts) => Some("a 7z split into parts (.001, .002 ...) cannot free space as it goes yet".to_string()),
         _ => None,
     }
 }
-
-pub const RAR_IN_PLACE: &str = "a RAR is extracted normally: S-Zip can read RAR but not change it (RAR's license forbids writing RAR files), so it cannot shrink one as it goes. Use szip x, which keeps the archive";
 
 pub struct Row {
     pub name: String,

@@ -235,10 +235,11 @@ impl Source for SevenSource<'_> {
     fn groups(&self) -> Vec<Vec<usize>> {
         self.o.folder_items.iter().filter(|v| !v.is_empty()).cloned().collect()
     }
-    fn read_group(&self, archive: &Path, g: usize, threads: usize, side: usize, stop: &AtomicBool, each: &mut dyn FnMut(usize, &mut dyn Read) -> Result<()>) -> Result<()> {
-        let k = (0..self.o.folder_items.len()).filter(|k| !self.o.folder_items[*k].is_empty()).nth(g).ok_or_else(|| err("no such block"))?;
+    fn read_group(&self, archive: &Path, g: usize, threads: usize, _side: usize, stop: &AtomicBool, each: &mut dyn FnMut(usize, &mut dyn Read) -> Result<()>) -> Result<()> {
+        let running: Vec<usize> = (0..self.o.folder_items.len()).filter(|k| !self.o.folder_items[*k].is_empty()).collect();
+        let k = *running.get(g).ok_or_else(|| err("no such block"))?;
         let file = crate::index::open_at(archive)?;
-        let t = crate::sevenz::extract::block_threads(self.o, k, side, threads);
+        let t = crate::sevenz::extract::block_threads(self.o, k, &running, threads);
         crate::sevenz::extract::each_file(self.o, archive, &*file, k, t, stop, |idx, r| each(idx, r))
     }
 }

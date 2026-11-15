@@ -369,3 +369,60 @@ pub fn make_dirs<'a>(dirs: impl Iterator<Item = &'a Path>) -> io::Result<()> {
     }
     Ok(())
 }
+
+const ZONE: &str = ":Zone.Identifier";
+
+fn zone_path(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(ZONE);
+    PathBuf::from(s)
+}
+
+pub fn zone_of(archive: &Path) -> Option<Vec<u8>> {
+    let b = fs::read(zone_path(archive)).ok()?;
+    (!b.is_empty() && b.len() <= 64 << 10 && b.starts_with(b"[ZoneTransfer]")).then_some(b)
+}
+
+pub struct Marked {
+    pub files: usize,
+    pub failed: usize,
+}
+
+pub fn mark_tree(dir: &Path, zone: &[u8]) -> Marked {
+    use rayon::prelude::*;
+    let mut files = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for x in rd.flatten() {
+            let Ok(t) = x.file_type() else { continue };
+            if t.is_dir() {
+                if !(d == dir && x.file_name().to_string_lossy().eq_ignore_ascii_case(crate::names::JOURNAL_DIR)) {
+                    todo.push(x.path());
+                }
+            } else if t.is_file() {
+                files.push(x.path());
+            }
+        }
+    }
+    let failed = files.par_iter().filter(|f| mark_one(f, zone).is_err()).count();
+    Marked { files: files.len(), failed }
+}
+
+fn mark_one(f: &Path, zone: &[u8]) -> io::Result<()> {
+    match fs::write(zone_path(f), zone) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let mut perm = fs::metadata(f)?.permissions();
+            if !perm.readonly() {
+                return Err(e);
+            }
+            perm.set_readonly(false);
+            fs::set_permissions(f, perm.clone())?;
+            let r = fs::write(zone_path(f), zone);
+            perm.set_readonly(true);
+            fs::set_permissions(f, perm)?;
+            r
+        }
+    }
+}

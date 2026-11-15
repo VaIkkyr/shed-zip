@@ -27,37 +27,46 @@ files grow once unpacked, plus some spare.
   archive. Everything else comes out and the archive shrinks to just those.
 - **Even one huge file works.** If a single file is bigger than all your free
   space, S-Zip frees the archive while that file is still being written
-  (zip and most 7z archives).
+  (zip, RAR 5 and most 7z archives).
 - **Packing works the same way.** Compress a folder into an archive while the
   originals are deleted as they go in, so you can pack up a full drive too.
 - **It is quick.** Every core of your processor works at once.
 - **It opens what you have.** .zip, .7z, .rar and S-Zip's own .szip, including
-  multi-part RAR sets, split 7z files and password protected 7z and RAR. It
-  just asks for the password.
+  multi-part RAR sets, split 7z files and password protected zip, 7z and RAR.
+  It just asks for the password.
+- **Downloads stay safe.** If the archive came from the internet, every file
+  that comes out keeps Windows' "downloaded from the internet" mark, so Windows
+  still checks it before running it.
 - **Many at once.** Select several archives, right-click, and extract them all,
   each into its own folder.
 
 ## How fast
 
-Extracting while the archive shrinks, on a regular desktop (Ryzen 5 5500, NVMe
-SSD):
+Measured on a regular desktop (Ryzen 5 5500, 32 GB, a budget NVMe SSD). Each
+number is the middle of three runs, with the drive left to settle between
+runs. The archives were made by the most used free archiver and by RAR itself,
+not by S-Zip.
 
-| What was extracted | Time |
-|---|---|
-| 20,000 small files, 400 MB, zip | 5.5 seconds |
-| The same 20,000 files, 7z | 19.5 seconds |
-| 6 large files, 480 MB, zip | 1 second |
+**A game: 337 files, 1.5 GB**
 
-The latest version handles small files about 4 times faster than the one
-before it (22.9 s down to 5.5 s for that zip).
+| Archive | S-Zip | S-Zip, freeing space | The other tool |
+|---|---|---|---|
+| zip | 1.8 s | 1.8 s | 11.0 s |
+| 7z | 6.7 s | 8.2 s | 5.5 s |
+| rar | 7.2 s | 9.7 s | 8.6 s (RAR's own) |
 
-For a normal extract or compress, against the most used archive tool:
+**20,000 small files, 313 MB**
 
-| Test | Other tool | S-Zip |
-|---|---|---|
-| Compress a 3 GB game (320 files) | 60 s | 45 s |
-| Extract a 3 GB game (320 files) | 49 s | 27 s |
-| Compress 3 GB of small files (49,000 files) | 43 s | 39 s |
+| Archive | S-Zip | S-Zip, freeing space | The other tool |
+|---|---|---|---|
+| zip | 2.2 s | 4.3 s | 12.3 s |
+| 7z | 3.3 s | 11.1 s | 11.8 s |
+| rar | 15.3 s | 59.0 s | 13.6 s (RAR's own) |
+
+Windows' own PowerShell unzip took 7.7 s and 52.0 s for the two zip files.
+
+Where S-Zip is not ahead yet: 7z files of big game data, and RAR files with
+many small files, above all when freeing space. Both are being worked on.
 
 ## Install
 
@@ -110,13 +119,14 @@ and carries on.
 - The space you need is what the files grow by once unpacked. For games and
   videos that is usually small, for text and documents it can be a lot more.
   S-Zip shows the exact number before it starts.
-- A single RAR file can only be extracted normally: RAR's license does not
-  allow other programs to change RAR files. Multi-part RAR sets do free space,
-  one part at a time.
+- RAR files free space too: a single RAR 5 file (solid ones included) and
+  multi-part RAR sets, one part at a time. Old RAR 4 files and single RAR files
+  with a password extract normally, without freeing space.
 - If the folder S-Zip would extract into already has files in it, S-Zip picks a
   new one next to it, like "name (2)".
-- Password protected zip archives are not supported yet.
 - `.szip` archives open in any tool that reads 7z.
+- Once a day S-Zip asks GitHub whether a newer version is out and says so on
+  its home screen. Nothing about you or your files is sent.
 
 ## Command line
 

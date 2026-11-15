@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use szip_core::{any, extract, human_bytes, inplace, journal, pack, packmove, plan, sevenz};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Default)]
 struct Jobs {
@@ -288,6 +288,17 @@ fn show_window(window: tauri::WebviewWindow) {
 }
 
 #[tauri::command]
+async fn check_update(app: AppHandle) -> Option<String> {
+    let dir = app.path().app_local_data_dir().ok()?;
+    tauri::async_runtime::spawn_blocking(move || szip_core::update::check(env!("CARGO_PKG_VERSION"), &dir)).await.ok().flatten()
+}
+
+#[tauri::command]
+fn open_release() {
+    let _ = std::process::Command::new("explorer").arg(szip_core::update::PAGE).spawn();
+}
+
+#[tauri::command]
 fn stop_job(jobs: State<Jobs>, id: u64) {
     if let Some(s) = jobs.stops.lock().unwrap().get(&id) {
         s.store(true, Relaxed);
@@ -371,9 +382,8 @@ fn spawn_job(app: AppHandle, jobs: &Jobs, sample: impl Fn() -> Sample + Send + '
     id
 }
 
-fn threads(writing: bool) -> usize {
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    if writing { (cores / 2).clamp(1, 8) } else { cores }
+fn threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
 }
 
 fn plain_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: Option<PathBuf>, password: Option<String>) -> Result<u64, String> {
@@ -383,16 +393,22 @@ fn plain_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: Option<PathBuf>
     let progress = Arc::new(extract::Progress::default());
     let p2 = progress.clone();
     let sample = move || Sample { packed: 0, done_bytes: p2.bytes.load(Relaxed), total_bytes, done_files: p2.files.load(Relaxed), total_files, done_parts: p2.parts.load(Relaxed), total_parts: p2.parts_total.load(Relaxed), ..Default::default() };
+    let zone = szip_core::fsx::zone_of(&archive);
     Ok(spawn_job(app, jobs, sample, move |stop| {
         let stopped = |m: String| if stop.load(Relaxed) { Outcome::Stopped(String::new()) } else { Outcome::Failed(m) };
         match out {
-            None => match o.test(&archive, threads(false), &progress, &stop) {
+            None => match o.test(&archive, threads(), &progress, &stop) {
                 Ok(r) if r.problems.is_empty() => Outcome::Done { message: format!("{} files, {}. No errors.", plan::count(r.files), human_bytes(r.bytes)), output: None },
                 Ok(r) => Outcome::Failed(format!("{} problem{}:\n{}", r.problems.len(), if r.problems.len() == 1 { "" } else { "s" }, r.problems.iter().take(30).cloned().collect::<Vec<_>>().join("\n"))),
                 Err(e) => stopped(e.0),
             },
-            Some(out) => match o.extract_to(&archive, &out, threads(true), &progress, &stop) {
-                Ok(r) => Outcome::Done { message: format!("{} files, {}.", plan::count(r.files), human_bytes(r.bytes)), output: Some(out.display().to_string()) },
+            Some(out) => match o.extract_to(&archive, &out, threads(), &progress, &stop) {
+                Ok(r) => {
+                    if let Some(z) = &zone {
+                        szip_core::fsx::mark_tree(&out, z);
+                    }
+                    Outcome::Done { message: format!("{} files, {}.", plan::count(r.files), human_bytes(r.bytes)), output: Some(out.display().to_string()) }
+                }
                 Err(e) => stopped(e.0),
             },
         }
@@ -420,17 +436,24 @@ fn inplace_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, out: PathBuf, keep
     let l2 = live.clone();
     let sample = move || l2.lock().unwrap().clone();
     let kind = any::kind_for_run(&archive, &out);
-    spawn_job(app, jobs, sample, move |stop| match kind {
-        any::Kind::SevenZ => run_inplace(&live, &stop, &out, keep, password.as_deref(), |o| sevenz::inplace::extract(&archive, &out, o)),
-        any::Kind::Rar => run_rar_parts(&live, &stop, &archive, &out, &keep, password.as_deref()),
-        any::Kind::Fast => Outcome::Failed(format!("Not started: {}.", any::FAST_IN_PLACE)),
-        any::Kind::Zip => run_inplace(&live, &stop, &out, keep, password.as_deref(), |o| inplace::extract(&archive, &out, o)),
+    let zone = szip_core::fsx::zone_of(&archive);
+    spawn_job(app, jobs, sample, move |stop| {
+        let r = match kind {
+            any::Kind::SevenZ => run_inplace(&live, &stop, &out, keep, password.as_deref(), |o| sevenz::inplace::extract(&archive, &out, o)),
+            any::Kind::Rar => run_rar_parts(&live, &stop, &archive, &out, &keep, password.as_deref()),
+            any::Kind::Fast => Outcome::Failed(format!("Not started: {}.", any::FAST_IN_PLACE)),
+            any::Kind::Zip => run_inplace(&live, &stop, &out, keep, password.as_deref(), |o| inplace::extract(&archive, &out, o)),
+        };
+        if let (Outcome::Done { .. }, Some(z)) = (&r, &zone) {
+            szip_core::fsx::mark_tree(&out, z);
+        }
+        r
     })
 }
 
 fn run_rar_parts(live: &Mutex<Sample>, stop: &AtomicBool, archive: &Path, out: &Path, keep: &[String], password: Option<&str>) -> Outcome {
     if !keep.is_empty() {
-        return Outcome::Failed("Not started: a RAR cannot keep files, RAR's license forbids changing it.".into());
+        return Outcome::Failed("Not started: keeping files inside a RAR is not supported yet.".into());
     }
     let (files, bytes) = match any::open_with(archive, password) {
         Ok(o) => (o.files(), o.unpacked()),
@@ -465,7 +488,7 @@ fn run_inplace<R: Problems>(live: &Mutex<Sample>, stop: &AtomicBool, out: &Path,
         };
         let opts: inplace::Options<R> = inplace::Options {
             keep,
-            threads: threads(true),
+            threads: threads(),
             stop,
             confirm: &|_| true,
             on_resume: &|done, total| notes.lock().unwrap().push(format!("Continued from {} of {}.", plan::count(done as u64), plan::count(total as u64))),
@@ -510,7 +533,7 @@ fn pack_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, sources: Vec<PathBuf>
     let progress = Arc::new(pack::Progress::default());
     let p2 = progress.clone();
     let sample = move || Sample { packed: p2.bytes_out.load(Relaxed), done_bytes: p2.bytes_in.load(Relaxed), total_bytes, done_files: p2.files.load(Relaxed), total_files, ..Default::default() };
-    let o = pack::Options { method, threads: threads(false), chunk: pack::Options::chunk_from_env(4 << 20) };
+    let o = pack::Options { method, threads: threads(), chunk: pack::Options::chunk_from_env(4 << 20) };
     let seven = sevenz::write::is_7z_name(&archive);
     let seven_level = match method {
         pack::Method::Store => 0,
@@ -521,7 +544,7 @@ fn pack_job(app: AppHandle, jobs: &Jobs, archive: PathBuf, sources: Vec<PathBuf>
     }
     Ok(spawn_job(app, jobs, sample, move |stop| {
         let result = if seven {
-            sevenz::write::create(&archive, &sources, &sevenz::write::Options::new(seven_level, threads(false)), &stop, &progress).map(|r| (r, Vec::new()))
+            sevenz::write::create(&archive, &sources, &sevenz::write::Options::new(seven_level, threads()), &stop, &progress).map(|r| (r, Vec::new()))
         } else if move_files {
             packmove::pack_move(&archive, &sources, &o, &stop, &progress, &|_| true)
         } else {
@@ -613,7 +636,7 @@ fn main() {
         })
         .plugin(tauri_plugin_dialog::init())
         .manage(Jobs::default())
-        .invoke_handler(tauri::generate_handler![set_title, minimize, close_window, startup, open_archive, plan_extract, free_space, suggest_archive, count_sources, show_window, fit_window, start_job, stop_job])
+        .invoke_handler(tauri::generate_handler![set_title, minimize, close_window, startup, open_archive, plan_extract, free_space, suggest_archive, count_sources, show_window, fit_window, start_job, stop_job, check_update, open_release])
         .run(tauri::generate_context!())
         .expect("S-Zip could not start its window");
 }

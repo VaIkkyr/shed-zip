@@ -18,6 +18,7 @@ pub mod rar5;
 pub mod rar5run;
 pub mod sets;
 pub mod sevenz;
+pub mod update;
 pub mod stream;
 pub mod wintime;
 pub mod zblock;

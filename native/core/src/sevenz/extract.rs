@@ -145,11 +145,17 @@ impl<R: Read> Read for Checked<R> {
     }
 }
 
-pub fn block_threads(o: &Opened, k: usize, side: usize, threads: usize) -> u32 {
+fn block_size(o: &Opened, k: usize) -> u64 {
+    o.folder_items[k].iter().map(|&i| o.header.items[i].size).sum::<u64>().max(1)
+}
+
+pub fn block_threads(o: &Opened, k: usize, running: &[usize], threads: usize) -> u32 {
     if !o.header.folders[k].coders.iter().any(|c| c.id == ID_LZMA2) {
         return 1;
     }
-    (threads / side.max(1)).max(1) as u32
+    let threads = threads.max(1) as u64;
+    let total: u64 = running.iter().map(|&b| block_size(o, b)).sum::<u64>().max(1);
+    (threads * block_size(o, k)).div_ceil(total).clamp(1, threads) as u32
 }
 pub fn each_file(o: &Opened, path: &Path, file: &dyn crate::index::At, k: usize, threads: u32, stop: &AtomicBool, mut each: impl FnMut(usize, &mut dyn Read) -> Result<()>) -> Result<()> {
     let offs = o.header.pack_offsets();
@@ -206,7 +212,6 @@ fn done(progress: &Progress) {
 pub fn test(archive: &Path, o: &Opened, threads: usize, progress: &Progress, stop: &AtomicBool) -> Result<TestReport> {
     let mut problems: Vec<String> = o.problems.iter().filter(|p| matches!(p.kind, "layout" | "method" | "encrypted")).map(|p| format!("{}: {}", p.name, p.error)).collect();
     let blocks = readable(o);
-    let side = blocks.len().min(threads.max(1));
     let found: Vec<String> = pool(threads)?.install(|| {
         blocks
             .par_iter()
@@ -215,7 +220,7 @@ pub fn test(archive: &Path, o: &Opened, threads: usize, progress: &Progress, sto
                     Ok(f) => f,
                     Err(x) => return Some(format!("cannot read the archive ({x})")),
                 };
-                let t = block_threads(o, k, side, threads);
+                let t = block_threads(o, k, &blocks, threads);
                 each_file(o, archive, &*file, k, t, stop, |idx, r| {
                     io::copy(&mut Seen { inner: r, n: &progress.bytes }, &mut io::sink()).map_err(|e| err(format!("damaged ({e})")))?;
                     let _ = idx;
@@ -296,7 +301,6 @@ pub fn extract_to(archive: &Path, o: &Opened, out: &Path, threads: usize, progre
     }
     drop(setup);
     let blocks = readable(o);
-    let side = blocks.len().min(threads.max(1));
     let writers = (threads / 2).clamp(1, 6);
     let (tx, rx) = mpsc::channel::<(usize, Vec<u8>)>();
     let rx = Mutex::new(rx);
@@ -337,7 +341,7 @@ pub fn extract_to(archive: &Path, o: &Opened, out: &Path, threads: usize, progre
                     Ok(f) => f,
                     Err(x) => return fail("the archive", format!("cannot be read ({x})")),
                 };
-                let t = block_threads(o, k, side, threads);
+                let t = block_threads(o, k, &blocks, threads);
                 let r = each_file(o, archive, &*file, k, t, stop, |idx, r| {
                     let it = &items[idx];
                     if it.size <= WHOLE {

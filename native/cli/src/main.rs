@@ -28,7 +28,7 @@ const HELP: &str = "Shed-Zip (S-Zip) native: extract a zip or 7z while it shrink
       --sources-list <file>  more files or folders to add, one per line
       folder  adds the folder itself;  folder\\*  adds what is in it
       --password <p>     the password of an encrypted zip, 7z or RAR
-      --threads <n>      worker threads (test and a: every core; extract and x: half)
+      --threads <n>      worker threads (default: every core)
 
 Everything is extracted. Kept files also stay in the archive, which then
 holds only them; with nothing kept, the archive is deleted at the end.
@@ -93,7 +93,7 @@ fn parse() -> std::result::Result<Args, (String, i32)> {
         }
     }
     let (Some(cmd), Some(archive)) = (pos.first().cloned(), pos.get(1).cloned()) else { return Err((HELP.into(), 1)) };
-    if !matches!(cmd.as_str(), "list" | "test" | "plan" | "extract" | "x" | "mount" | "a" | "_create-bench" | "_blocks" | "_rar5") || (cmd != "a" && pos.len() > 3) {
+    if !matches!(cmd.as_str(), "list" | "test" | "plan" | "extract" | "x" | "mount" | "a" | "_create-bench" | "_blocks" | "_rar5" | "_latest") || (cmd != "a" && pos.len() > 3) {
         return Err((HELP.into(), 1));
     }
     let sources: Vec<PathBuf> = if cmd == "a" { pos[2..].iter().map(PathBuf::from).chain(listed).collect() } else { Vec::new() };
@@ -104,8 +104,7 @@ fn parse() -> std::result::Result<Args, (String, i32)> {
         out = pos.get(2).map(PathBuf::from);
     }
     if threads == 0 {
-        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        threads = if cmd == "test" || cmd == "a" { cores } else { (cores / 2).clamp(1, 8) };
+        threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     }
     Ok(Args { cmd, archive: PathBuf::from(archive), out, sources, threads, yes, json, keep, method, level, move_files, password })
 }
@@ -276,6 +275,15 @@ fn cmd_rar_parts(archive: &Path, out: &Path, pw: Option<&str>) -> i32 {
             eprintln!("Error: {e}");
             eprintln!("Nothing is lost: run the same command again to carry on.");
             1
+        }
+    }
+}
+
+fn mark(out: &Path, zone: Option<&[u8]>) {
+    if let Some(z) = zone {
+        let m = szip_core::fsx::mark_tree(out, z);
+        if m.failed > 0 {
+            eprintln!("{} of {} files could not be marked as downloaded from the internet.", count(m.failed as u64), count(m.files as u64));
         }
     }
 }
@@ -537,6 +545,15 @@ fn run() -> Result<i32> {
             println!("created {n} files of {bytes} bytes in {:.2} s ({:.3} ms each)", took.as_secs_f64(), took.as_secs_f64() * 1000.0 / n as f64);
             Ok(0)
         }
+        "_latest" => {
+            let current = args.archive.to_string_lossy().into_owned();
+            let latest = match &args.out {
+                Some(repo) => szip_core::update::latest_from(&repo.to_string_lossy())?,
+                None => szip_core::update::latest()?,
+            };
+            println!("latest {latest}; newer than {current}: {}", szip_core::update::newer(&current, &latest));
+            Ok(0)
+        }
         "_rar5" => {
             let t = Instant::now();
             let n = szip_core::rar5::extract_all(&archive, &out)?;
@@ -609,8 +626,15 @@ fn run() -> Result<i32> {
             }
         }
         "plan" if any::kind_for_run(&archive, &out) == any::Kind::Rar => {
-            eprintln!("Cannot plan: {}.", any::RAR_IN_PLACE);
-            Ok(2)
+            let o = any::open_with(&archive, args.password.as_deref())?;
+            let any::Opened::Rar(r) = &o else { return Err(szip_core::err("this is not a RAR")) };
+            if let Err(why) = szip_core::rar::can_free(r) {
+                eprintln!("Cannot free space as it goes: {why}. Use szip x, which keeps the archive.");
+                return Ok(2);
+            }
+            let free = szip_core::fsx::volume(out.parent().unwrap_or(&out)).free;
+            println!("{} files, {} out. Needs about {} free at the worst moment, {} is free.", count(o.files()), human_bytes(o.unpacked()), human_bytes(szip_core::rar::peak_need(r)), human_bytes(free));
+            Ok(0)
         }
         "plan" if any::kind_for_run(&archive, &out) == any::Kind::SevenZ => match sevenz::inplace::inspect(&archive, &out, &args.keep, args.password.as_deref()) {
             Ok(r) => {
@@ -635,9 +659,17 @@ fn run() -> Result<i32> {
                 Ok(1)
             }
         },
-        "extract" => Ok(cmd_extract(&args, &archive, &out)),
+        "extract" => {
+            let zone = szip_core::fsx::zone_of(&archive);
+            let code = cmd_extract(&args, &archive, &out);
+            if code == 0 {
+                mark(&out, zone.as_deref());
+            }
+            Ok(code)
+        }
         "a" => Ok(cmd_pack(&args, &archive)),
         "x" => {
+            let zone = szip_core::fsx::zone_of(&archive);
             let o = any::open_with(&archive, args.password.as_deref())?;
             let profiling = std::env::var("SZIP_PROFILE").as_deref() == Ok("1");
             extract::profile::ON.store(profiling, Ordering::Relaxed);
@@ -646,6 +678,7 @@ fn run() -> Result<i32> {
             done.store(true, Ordering::Relaxed);
             let _ = h.join();
             let report = report?;
+            mark(&out, zone.as_deref());
             if profiling {
                 println!("{}", extract::profile::report());
                 println!("7z: {}", szip_core::sevenz::extract::prof::report());
