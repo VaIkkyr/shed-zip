@@ -53,7 +53,7 @@ not by S-Zip.
 |---|---|---|---|
 | zip | 1.8 s | 1.8 s | 11.0 s |
 | 7z | 6.7 s | 8.2 s | 5.5 s |
-| rar | 7.2 s | 9.7 s | 8.6 s (RAR's own) |
+| rar | 7.4 s | 8.4 s | 7.8 s (RAR's own) |
 
 **20,000 small files, 313 MB**
 
@@ -61,12 +61,12 @@ not by S-Zip.
 |---|---|---|---|
 | zip | 2.2 s | 4.3 s | 12.3 s |
 | 7z | 3.3 s | 11.1 s | 11.8 s |
-| rar | 15.3 s | 59.0 s | 13.6 s (RAR's own) |
+| rar | 2.5 s | 3.7 s | 14.0 s (RAR's own) |
 
 Windows' own PowerShell unzip took 7.7 s and 52.0 s for the two zip files.
 
-Where S-Zip is not ahead yet: 7z files of big game data, and RAR files with
-many small files, above all when freeing space. Both are being worked on.
+Where S-Zip is not ahead yet: 7z files of big game data. That is being worked
+on.
 
 ## Install
 

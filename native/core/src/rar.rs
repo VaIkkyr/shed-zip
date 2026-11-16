@@ -363,7 +363,7 @@ pub fn test(o: &Opened, progress: &Progress, stop: &AtomicBool) -> Result<TestRe
     Ok(TestReport { files, bytes, problems })
 }
 
-pub fn extract_to(o: &Opened, out: &Path, progress: &Progress, stop: &AtomicBool) -> Result<ExtractReport> {
+pub fn extract_to(o: &Opened, out: &Path, threads: usize, progress: &Progress, stop: &AtomicBool) -> Result<ExtractReport> {
     if !o.problems.is_empty() {
         let list: Vec<String> = o.problems.iter().take(10).map(|p| format!("  {}: {}", p.name, p.error)).collect();
         return Err(err(format!("the archive cannot be extracted safely ({} problems):\n{}", o.problems.len(), list.join("\n"))));
@@ -372,6 +372,11 @@ pub fn extract_to(o: &Opened, out: &Path, progress: &Progress, stop: &AtomicBool
         return Err(err(format!("the output folder is not empty: {}", out.display())));
     }
     fs::create_dir_all(out)?;
+    if !o.multi && o.password.is_none() && crate::rar5x::can(&o.first) {
+        progress.parts_total.store(1, Relaxed);
+        progress.parts.store(1, Relaxed);
+        return crate::rar5x::extract(&o.first, out, threads, progress, stop);
+    }
     let by_name: std::collections::HashMap<&str, usize> = o.entries.iter().enumerate().map(|(i, e)| (e.name.as_str(), i)).collect();
     let mut calls = Calls { missing: None, password: false, pw: wide_pw(o.password.as_deref()), probe: false, seen: false, progress: Some(progress), stop: Some(stop) };
     progress.parts_total.store(volume_files(&o.first).len() as u64, Relaxed);

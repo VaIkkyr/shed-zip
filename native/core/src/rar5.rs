@@ -25,6 +25,7 @@ pub struct Entry {
     pub crc: Option<u32>,
     pub mtime: Option<u64>,
     pub attr: u32,
+    pub windows: bool,
     pub method: u32,
     pub ver7: bool,
     pub solid: bool,
@@ -141,7 +142,7 @@ pub fn read(path: &Path) -> Result<Archive> {
                 let mut mtime = if ff & 2 != 0 { Some(c.u32()? as u64 * 10_000_000 + 116_444_736_000_000_000) } else { None };
                 let crc = if ff & 4 != 0 { Some(c.u32()?) } else { None };
                 let ci = c.v()?;
-                let _host = c.v()?;
+                let host = c.v()?;
                 let nlen = c.v()? as usize;
                 let name = String::from_utf8_lossy(c.n(nlen)?).replace('\\', "/");
                 let ver = ci & 0x3f;
@@ -163,8 +164,25 @@ pub fn read(path: &Path) -> Result<Archive> {
                         1 => encrypted = true,
                         3 => {
                             let tf = x.v()?;
-                            if tf & 2 != 0 {
-                                mtime = Some(if tf & 1 != 0 { x.u32()? as u64 * 10_000_000 + 116_444_736_000_000_000 } else { u64::from_le_bytes(x.n(8)?.try_into().unwrap()) });
+                            let unix = tf & 1 != 0;
+                            let mut seen = 0usize;
+                            let mut first: Option<u64> = None;
+                            for bit in [2u64, 4, 8] {
+                                if tf & bit != 0 {
+                                    let v = if unix { x.u32()? as u64 } else { u64::from_le_bytes(x.n(8)?.try_into().unwrap()) };
+                                    if bit == 2 {
+                                        first = Some(v);
+                                    }
+                                    seen += 1;
+                                }
+                            }
+                            if let Some(v) = first {
+                                mtime = Some(if unix {
+                                    let ns = if tf & 0x10 != 0 && seen > 0 { x.u32()? as u64 & 0x3fff_ffff } else { 0 };
+                                    v * 10_000_000 + ns / 100 + 116_444_736_000_000_000
+                                } else {
+                                    v
+                                });
                             }
                         }
                         5 => link = true,
@@ -184,6 +202,7 @@ pub fn read(path: &Path) -> Result<Archive> {
                     crc,
                     mtime,
                     attr,
+                    windows: host == 0,
                     method: ((ci >> 7) & 7) as u32,
                     ver7,
                     solid: ci & 0x40 != 0,

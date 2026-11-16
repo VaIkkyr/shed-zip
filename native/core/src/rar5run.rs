@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 const LIST: &str = "rar5-list.bin";
 const MARK: &str = "rar5-mark.bin";
 const STATE: &str = "rar5-state.bin";
+const CHECK_FREE_EVERY: u64 = 16 << 20;
 
 fn dir(out: &Path) -> PathBuf {
     out.join(crate::names::JOURNAL_DIR)
@@ -93,6 +94,7 @@ fn dec(b: &[u8]) -> Option<Vec<Entry>> {
             crc: (x[3] >> 40 == 1).then_some(x[3] as u32),
             mtime: (x[4] > 0).then_some(x[4]),
             attr: x[5] as u32,
+            windows: false,
             method: x[6] as u32,
             window: x[7],
             ver7: f[1] == 1,
@@ -165,7 +167,7 @@ fn save_state(out: &Path, d: &Decoder, m: &Mark) -> Result<()> {
     Ok(())
 }
 
-fn target(out: &Path, name: &str) -> Result<PathBuf> {
+pub(crate) fn target(out: &Path, name: &str) -> Result<PathBuf> {
     let parts = crate::names::safe_parts(name).map_err(|why| err(format!("\"{name}\" {why}")))?;
     let mut t = out.to_path_buf();
     for p in parts {
@@ -271,6 +273,105 @@ impl Drop for Flusher {
     }
 }
 
+struct Job {
+    t: PathBuf,
+    part: PathBuf,
+    data: Vec<u8>,
+    e: Entry,
+}
+
+fn write_job(j: &Job) -> Result<()> {
+    match crate::fsx::create_guarded(&j.t)? {
+        Some(mut f) => {
+            f.write_all(&j.data)?;
+            crate::rar5x::times(&f, &j.e)?;
+            crate::fsx::keep(&f)?;
+            crash_point("written", None);
+            crate::fsx::flush_no_sync(&f)?;
+        }
+        None => {
+            let mut f = File::create(&j.part)?;
+            f.write_all(&j.data)?;
+            crate::rar5x::times(&f, &j.e)?;
+            crate::fsx::flush_no_sync(&f)?;
+            drop(f);
+            crash_point("written", None);
+            rename_retry(&j.part, &j.t)?;
+        }
+    }
+    crash_point("kept", None);
+    Ok(())
+}
+
+struct Writers {
+    tx: Option<std::sync::mpsc::SyncSender<Job>>,
+    left: std::sync::Arc<(std::sync::Mutex<(usize, Option<String>)>, std::sync::Condvar)>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+const WRITERS: usize = 8;
+const QUEUE: usize = 32;
+
+impl Writers {
+    fn new() -> Writers {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(QUEUE);
+        let left = std::sync::Arc::new((std::sync::Mutex::new((0usize, None)), std::sync::Condvar::new()));
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let workers = (0..WRITERS)
+            .map(|_| {
+                let l = left.clone();
+                let rx = rx.clone();
+                std::thread::spawn(move || loop {
+                    let next = rx.lock().unwrap().recv();
+                    let Ok(j) = next else { break };
+                    let r = write_job(&j);
+                    if r.is_err() {
+                        let _ = fs::remove_file(&j.part);
+                    }
+                    let mut g = l.0.lock().unwrap();
+                    g.0 -= 1;
+                    if let Err(e) = r {
+                        g.1.get_or_insert(format!("\"{}\": {}", j.e.name, e.0));
+                    }
+                    l.1.notify_all();
+                })
+            })
+            .collect();
+        Writers { tx: Some(tx), left, workers }
+    }
+
+    fn send(&self, j: Job) -> Result<()> {
+        if let Some(e) = self.left.0.lock().unwrap().1.clone() {
+            return Err(err(format!("could not write {e}")));
+        }
+        self.left.0.lock().unwrap().0 += 1;
+        if self.tx.as_ref().unwrap().send(j).is_err() {
+            return Err(err("the file writers stopped"));
+        }
+        Ok(())
+    }
+
+    fn wait(&self) -> Result<()> {
+        let mut g = self.left.0.lock().unwrap();
+        while g.0 > 0 {
+            g = self.left.1.wait(g).unwrap();
+        }
+        match g.1.take() {
+            Some(e) => Err(err(format!("could not write {e}"))),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Writers {
+    fn drop(&mut self) {
+        self.tx = None;
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
 fn punch_to(fh: &File, upto: u64) -> Result<()> {
     crate::stream::release(fh, 0, upto)?;
     crash_point("rar5-released", None);
@@ -328,10 +429,12 @@ pub fn extract(archive: &Path, out: &Path, progress: &Progress, stop: &AtomicBoo
     let done_files = entries[..k.min(entries.len())].iter().filter(|e| !e.is_dir).count() as u64;
     progress.files.store(done_files, Relaxed);
     progress.bytes.store(entries[..k.min(entries.len())].iter().filter(|e| !e.is_dir).map(|e| e.size).sum::<u64>() + from.map(|i| i.done).unwrap_or(0), Relaxed);
-    for (i, e) in entries.iter().enumerate().skip(k) {
-        if !e.is_dir && Some(i) != from.map(|_| k) {
-            if let Ok(t) = target(out, &e.name) {
-                let _ = fs::remove_file(crate::inplace::part_path(&t));
+    if resumed {
+        for (i, e) in entries.iter().enumerate().skip(k) {
+            if !e.is_dir && Some(i) != from.map(|_| k) {
+                if let Ok(t) = target(out, &e.name) {
+                    let _ = fs::remove_file(crate::inplace::part_path(&t));
+                }
             }
         }
     }
@@ -346,9 +449,15 @@ pub fn extract(archive: &Path, out: &Path, progress: &Progress, stop: &AtomicBoo
     let _ = crate::stream::make_sparse(&fh);
     let chunk = crate::stream::chunk();
     let margin = crate::plan::margin().min(256 << 20);
+    fs::create_dir_all(out)?;
+    crate::fsx::prepare_guard(out);
     let flusher = Flusher::new();
+    let writers = Writers::new();
     let mut pipe = rar5::Pipe::new(&fh, &entries, k, from, &d)?;
     let mut last_punch = mark.map(|m| entries.get(m.k as usize).map(|e| e.data_start + m.inside.map(|i| i.at).unwrap_or(0)).unwrap_or(0)).unwrap_or(0);
+    let mut made: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut unchecked = u64::MAX;
+    let mut sent: std::collections::HashSet<String> = std::collections::HashSet::new();
     while k < entries.len() {
         if stop.load(Relaxed) {
             return Err(err(crate::extract::STOPPED));
@@ -356,19 +465,55 @@ pub fn extract(archive: &Path, out: &Path, progress: &Progress, stop: &AtomicBoo
         let e = &entries[k];
         let t = target(out, &e.name)?;
         if e.is_dir {
-            fs::create_dir_all(&t)?;
+            if made.insert(t.clone()) {
+                fs::create_dir_all(&t)?;
+            }
             k += 1;
             continue;
         }
         if let Some(p) = t.parent() {
-            fs::create_dir_all(p)?;
+            if made.insert(p.to_path_buf()) {
+                fs::create_dir_all(p)?;
+            }
         }
-        if crate::fsx::volume(out).free < margin.min(64 << 20) {
-            return Err(err(format!("not enough free space to go on ({} free)", human_bytes(crate::fsx::volume(out).free))));
+        if unchecked >= CHECK_FREE_EVERY {
+            let free = crate::fsx::volume(out).free;
+            if free < margin.min(64 << 20) {
+                return Err(err(format!("not enough free space to go on ({} free)", human_bytes(free))));
+            }
+            unchecked = 0;
         }
+        unchecked = unchecked.saturating_add(e.size);
         let part = crate::inplace::part_path(&t);
         crash_point("entry-start", None);
-        let mut p = match from {
+        if from.is_none() && e.packed < chunk && e.size <= crate::rar5x::WHOLE {
+            let mut m = crate::rar5x::Mem { buf: Vec::with_capacity(e.size as usize), crc: crc32fast::Hasher::new(), stop, bytes: &progress.bytes };
+            if e.method == 0 {
+                rar5::store(&fh, e, &mut m)?;
+            } else {
+                d.unpack_piped(&mut pipe, k, e, &mut m, None, u64::MAX, &mut |_, _| Ok(()))?;
+            }
+            crate::rar5x::check(e, m.buf.len() as u64, m.crc)?;
+            if !sent.insert(e.name.to_lowercase()) {
+                writers.wait()?;
+            }
+            writers.send(Job { t, part, data: m.buf, e: e.clone() })?;
+            progress.files.fetch_add(1, Relaxed);
+            k += 1;
+            let next = entries.get(k).map(|n| n.data_start).unwrap_or(e.data_start + e.packed);
+            if next >= last_punch + chunk && k < entries.len() {
+                writers.wait()?;
+                flusher.wait()?;
+                checkpoint(out, &fh, &d, Mark { k: k as u64, inside: None, state: true }, next)?;
+                last_punch = next;
+            }
+            continue;
+        }
+        let direct = if from.is_none() && e.packed < chunk { crate::fsx::create_guarded(&t)? } else { None };
+        let guarded = direct.is_some();
+        let mut p = match (direct, from) {
+            (Some(f), _) => Part { f, crc: crc32fast::Hasher::new(), n: 0, bytes: 0 },
+            (None, from) => match from {
             Some(i) => {
                 if !part.exists() && fs::metadata(&t).is_ok_and(|m| m.is_file() && m.len() >= i.done) {
                     rename_retry(&t, &part)?;
@@ -395,6 +540,7 @@ pub fn extract(archive: &Path, out: &Path, progress: &Progress, stop: &AtomicBoo
                 Part { f, crc, n: i.done, bytes: 0 }
             }
             None => Part { f: File::create(&part)?, crc: crc32fast::Hasher::new(), n: 0, bytes: 0 },
+            },
         };
         let start_from = from.take();
         if e.method == 0 {
@@ -409,6 +555,7 @@ pub fn extract(archive: &Path, out: &Path, progress: &Progress, stop: &AtomicBoo
             let ds = e.data_start;
             let part_ref = &part;
             let mut on_safe = |dd: &Decoder, i: Inside| -> Result<()> {
+                writers.wait()?;
                 flusher.wait()?;
                 fs::OpenOptions::new().write(true).open(part_ref)?.sync_all()?;
                 crash_point("rar5-part-synced", None);
@@ -425,19 +572,28 @@ pub fn extract(archive: &Path, out: &Path, progress: &Progress, stop: &AtomicBoo
         if let Some(m) = e.mtime.and_then(|v| crate::wintime::system_time(crate::index::Mtime::FileTime(v))) {
             p.f.set_times(fs::FileTimes::new().set_modified(m))?;
         }
-        flusher.send(p.f)?;
-        crash_point("written", None);
-        rename_retry(&part, &t)?;
+        if guarded {
+            crate::fsx::keep(&p.f)?;
+            crash_point("written", None);
+            flusher.send(p.f)?;
+        } else {
+            flusher.send(p.f)?;
+            crash_point("written", None);
+            rename_retry(&part, &t)?;
+        }
         crash_point("kept", None);
         progress.files.fetch_add(1, Relaxed);
         k += 1;
         let next = entries.get(k).map(|n| n.data_start).unwrap_or(e.data_start + e.packed);
         if next >= last_punch + chunk && k < entries.len() {
+            writers.wait()?;
             flusher.wait()?;
             checkpoint(out, &fh, &d, Mark { k: k as u64, inside: None, state: true }, next)?;
             last_punch = next;
         }
     }
+    writers.wait()?;
+    drop(writers);
     flusher.wait()?;
     drop(flusher);
     drop(fh);

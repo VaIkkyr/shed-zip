@@ -227,6 +227,21 @@ fn guarded(dir: Option<&Path>) -> bool {
     GUARD.load(Relaxed) == 1
 }
 
+pub fn prepare_guard(dir: &Path) {
+    let _ = guarded(Some(dir));
+}
+
+pub fn create_guarded(target: &Path) -> io::Result<Option<File>> {
+    if !guarded(target.parent()) {
+        return Ok(None);
+    }
+    crate::extract::create_with(target, GUARD_ACCESS, GUARD_FLAGS).map(Some)
+}
+
+pub fn keep(f: &File) -> io::Result<()> {
+    keep_on_close(f)
+}
+
 pub enum Out {
     Guarded(File),
     Part(File, PathBuf),

@@ -234,7 +234,7 @@ impl Opened {
         match self {
             Opened::Zip(o) => extract::extract_to(path, o, out, threads, progress, stop),
             Opened::SevenZ(o) => sevenz::extract::extract_to(path, o, out, threads, progress, stop),
-            Opened::Rar(o) => rar::extract_to(o, out, progress, stop),
+            Opened::Rar(o) => rar::extract_to(o, out, threads, progress, stop),
             Opened::Fast(o) => fast::extract_to(path, o, out, threads, progress, stop),
         }
     }
