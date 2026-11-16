@@ -8,9 +8,31 @@ use std::os::windows::fs::FileExt;
 pub const STORED: u16 = 0;
 pub const DEFLATE: u16 = 8;
 pub const ZSTD: u16 = 93;
+pub const BZIP2: u16 = 12;
+pub const LZMA: u16 = 14;
 
 pub fn supported(method: u16) -> bool {
-    matches!(method, STORED | DEFLATE | ZSTD)
+    matches!(method, STORED | DEFLATE | ZSTD | BZIP2 | LZMA)
+}
+
+fn lzma<'a>(mut r: impl Read + 'a, e: &Entry) -> std::io::Result<Box<dyn Read + 'a>> {
+    let mut head = [0u8; 4];
+    r.read_exact(&mut head)?;
+    let n = u16::from_le_bytes([head[2], head[3]]) as usize;
+    if n != 5 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("the LZMA settings are {n} bytes, not 5")));
+    }
+    let mut props = [0u8; 5];
+    r.read_exact(&mut props)?;
+    Ok(Box::new(crate::sevenz::sdk::SdkReader::lzma(r, &props, e.size)?))
+}
+
+fn other<'a>(method: u16, r: impl Read + 'a, e: &Entry) -> Option<std::io::Result<Box<dyn Read + 'a>>> {
+    match method {
+        LZMA => Some(lzma(r, e)),
+        BZIP2 => Some(Ok(Box::new(bzip2::read::MultiBzDecoder::new(r)))),
+        _ => None,
+    }
 }
 
 pub fn method_name(method: u16) -> String {
@@ -214,7 +236,10 @@ pub fn reader<'a>(file: &'a File, e: &'a Entry) -> Result<Box<dyn Read + 'a>> {
                 d.window_log_max(31)?;
                 Box::new(d)
             }
-            m => return Err(err(format!("\"{}\" is compressed with {}, which this version cannot read", e.name, method_name(m)))),
+            m => match other(m, range, e) {
+                Some(r) => r.map_err(|x| damaged(e, x))?,
+                None => return Err(err(format!("\"{}\" is compressed with {}, which this version cannot read", e.name, method_name(m)))),
+            },
         }
     };
     Ok(Box::new(Verified { inner, e, total: 0, crc: crc32fast::Hasher::new(), checked: false }))
@@ -359,7 +384,10 @@ fn decode_locked(file: &File, e: &Entry, out: &mut dyn Write, buf: &mut [u8]) ->
                 z.window_log_max(31)?;
                 Box::new(z)
             }
-            m => return Err(err(format!("\"{}\" is compressed with {}, which this version cannot read", e.name, method_name(m)))),
+            m => match other(m, &mut d, e) {
+                Some(r) => r.map_err(|x| damaged(e, x))?,
+                None => return Err(err(format!("\"{}\" is compressed with {}, which this version cannot read", e.name, method_name(m)))),
+            },
         };
         loop {
             let n = match src.read(buf) {
@@ -390,7 +418,7 @@ pub fn decode_to(file: &File, e: &Entry, out: &mut dyn Write, s: &mut Scratch) -
     if e.packed == 0 {
         return check(e, 0, 0);
     }
-    if e.packed <= SMALL_PACKED && e.size <= SMALL_SIZE {
+    if e.packed <= SMALL_PACKED && e.size <= SMALL_SIZE && matches!(e.method, STORED | DEFLATE | ZSTD) {
         return decode_small(file, e, out, s);
     }
     let range = BufReader::with_capacity(STREAM_BUF, RangeReader::new(file, e.data_start, e.packed));
@@ -402,6 +430,9 @@ pub fn decode_to(file: &File, e: &Entry, out: &mut dyn Write, s: &mut Scratch) -
             d.window_log_max(31)?;
             pump(e, &mut d, out, &mut s.stream)
         }
-        m => Err(err(format!("\"{}\" is compressed with {}, which this version cannot read", e.name, method_name(m)))),
+        m => match other(m, range, e) {
+            Some(r) => pump(e, &mut r.map_err(|x| damaged(e, x))?, out, &mut s.stream),
+            None => Err(err(format!("\"{}\" is compressed with {}, which this version cannot read", e.name, method_name(m)))),
+        },
     }
 }

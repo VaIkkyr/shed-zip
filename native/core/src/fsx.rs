@@ -227,6 +227,23 @@ fn guarded(dir: Option<&Path>) -> bool {
     GUARD.load(Relaxed) == 1
 }
 
+pub struct Urgent(i32);
+
+impl Urgent {
+    pub fn now() -> Urgent {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        let was = unsafe { GetThreadPriority(GetCurrentThread()) };
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+        Urgent(was)
+    }
+}
+
+impl Drop for Urgent {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), self.0) };
+    }
+}
+
 pub fn prepare_guard(dir: &Path) {
     let _ = guarded(Some(dir));
 }

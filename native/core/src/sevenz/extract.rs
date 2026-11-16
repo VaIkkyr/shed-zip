@@ -215,6 +215,7 @@ pub fn test(archive: &Path, o: &Opened, threads: usize, progress: &Progress, sto
     let found: Vec<String> = pool(threads)?.install(|| {
         blocks
             .par_iter()
+            .with_max_len(1)
             .filter_map(|&k| {
                 let file = match crate::index::open_at(archive) {
                     Ok(f) => f,
@@ -336,7 +337,7 @@ pub fn extract_to(archive: &Path, o: &Opened, out: &Path, threads: usize, progre
         }
         let tx = tx;
         pool(threads)?.install(|| {
-            blocks.par_iter().for_each(|&k| {
+            blocks.par_iter().with_max_len(1).for_each(|&k| {
                 let file = match crate::index::open_at(archive) {
                     Ok(f) => f,
                     Err(x) => return fail("the archive", format!("cannot be read ({x})")),

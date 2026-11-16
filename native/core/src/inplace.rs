@@ -10,13 +10,12 @@ use crate::stream;
 use crate::wintime::system_time;
 use crate::zipwrite::{build_tail, with_offset};
 use crate::{err, human_bytes, Error};
-use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Write};
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 fn entry_margin() -> u64 {
     std::env::var("SHEDZIP_TEST_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(256 << 20)
@@ -137,6 +136,33 @@ enum Res {
     Err(Error),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Waiting,
+    Running,
+    Done,
+    Failed,
+    Cut,
+}
+
+fn cost_of(e: &Entry) -> u64 {
+    if e.is_dir {
+        return 0;
+    }
+    let speed = match crate::zipcrypt::inner_method(e) {
+        crate::decode::LZMA | crate::decode::BZIP2 => 40,
+        crate::decode::DEFLATE => 250,
+        _ => 1000,
+    };
+    e.size / speed + 1
+}
+
+fn refresh(fh: &mut File, p: &Path) -> io::Result<()> {
+    let new = open_rw(p)?;
+    drop(std::mem::replace(fh, new));
+    Ok(())
+}
+
 fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options, resumed: bool) -> Result<Done, Fail> {
     let State { meta, index_bytes, mut entries, progress: last } = state;
     let comment = journal::hex_decode(&meta.comment);
@@ -228,198 +254,256 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options, resume
     }
     let mut out_bytes: u64 = entries.iter().filter(|e| e.lho >= cut_at).map(|e| e.size).sum();
     fsx::prepare_guard(out);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads.max(1)).build().map_err(|e| err(e.to_string()))?;
     let stop = o.stop;
     let mark_path = jp.dir.join(stream::MARK_FILE);
     let can_free = stream::volume_can_free(archive);
     let mut sparse = can_free && stream::make_sparse(&fh).is_ok();
     (o.on_progress)(&Status { done: done_count(cut_at), total, out_bytes, total_out, archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0), free: fsx::volume(out).free, name: "" });
-    let mut i = 0;
-    while i < todo.len() {
-        if stop.load(Relaxed) {
-            return Err(Fail::Stopped { msg: String::new(), done: done_count(cut_at), total });
-        }
-        let free = prof::time(prof::FREE, || fsx::volume(out).free);
-        let e0 = todo[i];
-        let marked = stream::load_mark(&mark_path).is_some_and(|m| m.lho == e0.lho);
-        if marked || (can_free && stream::streamable(e0) && !keep.contains(&e0.name) && e0.size + entry_margin() > free) {
-            if !marked && stream::need(e0, 0) + entry_margin() > free {
-                let msg = format!("not enough free space for \"{}\": even freed as it is written it needs {}, and {} is free", e0.name, human_bytes(stream::need(e0, 0) + entry_margin()), human_bytes(free));
-                return Err(Fail::Stopped { msg, done: done_count(cut_at), total });
-            }
-            if !sparse {
-                stream::make_sparse(&fh)?;
-                sparse = true;
-            }
-            observe_archive(archive);
-            let target = target_path(out, e0)?;
-            let part = part_path(&target);
-            let base = out_bytes;
-            let done_now = done_count(cut_at);
-            let free_now = || fsx::volume(out).free;
-            let archive_len = fh.metadata().map(|m| m.len()).unwrap_or(0);
-            let shown = std::cell::Cell::new((0u64, fsx::volume(out).free));
-            let on_bytes = |n: u64| {
-                let (at, mut free) = shown.get();
-                if n >= at + (256 << 20) {
-                    free = fsx::volume(out).free;
-                    shown.set((n, free));
+    let threads = o.threads.max(1);
+    let n = todo.len();
+    let written: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
+    let cost: Vec<u64> = todo.iter().map(|e| cost_of(e)).collect();
+    let mut by_cost: Vec<usize> = (0..n).collect();
+    by_cost.sort_by(|a, b| cost[*b].cmp(&cost[*a]));
+    let mut left_cost: u64 = cost.iter().sum();
+    let mut state = vec![Slot::Waiting; n];
+    let mut live: Vec<usize> = Vec::new();
+    let (mut i, mut next, mut slow, mut done_beyond) = (0usize, 0usize, 0usize, 0usize);
+    let mut failed: Option<Error> = None;
+    let mut stopped = false;
+    let mut last = String::new();
+    let margin = entry_margin();
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<(usize, bool)>();
+    let job_rx = std::sync::Mutex::new(job_rx);
+    let (res_tx, res_rx) = std::sync::mpsc::channel::<(usize, Res)>();
+    let shown = |done_beyond: usize, cut_at: u64, out_bytes: u64, state: &[Slot], live: &[usize], fh: &File, name: &str| {
+        let ahead: u64 = state.iter().zip(&todo).filter(|(s, _)| **s == Slot::Done).map(|(_, e)| e.size).sum::<u64>() + live.iter().map(|&k| written[k].load(Relaxed)).sum::<u64>();
+        (o.on_progress)(&Status { done: (done_count(cut_at) + done_beyond).min(total), total, out_bytes: out_bytes + ahead, total_out, archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0), free: fsx::volume(out).free, name });
+    };
+    let outcome = std::thread::scope(|sc| -> Result<(), Fail> {
+        for _ in 0..threads {
+            let res_tx = res_tx.clone();
+            let (job_rx, todo, written) = (&job_rx, &todo, &written);
+            sc.spawn(move || {
+                let f = File::open(archive);
+                let mut s = Scratch::default();
+                loop {
+                    let got = job_rx.lock().unwrap().recv();
+                    let Ok((k, urgent)) = got else { break };
+                    let _boost = urgent.then(fsx::Urgent::now);
+                    let r = if stop.load(Relaxed) {
+                        Res::Skipped
+                    } else {
+                        match &f {
+                            Ok(f) => match extract_one(f, &mut s, todo[k], out, &written[k]) {
+                                Ok(()) => Res::Ok,
+                                Err(x) => Res::Err(x),
+                            },
+                            Err(x) => Res::Err(err(format!("cannot read the archive ({x})"))),
+                        }
+                    };
+                    if res_tx.send((k, r)).is_err() {
+                        break;
+                    }
                 }
-                (o.on_progress)(&Status { done: done_now, total, out_bytes: base + n, total_out, archive_len, free, name: &e0.name });
-            };
-            let big = stream::Big { archive: &fh, entry: e0, target: &target, part: &part, mark_path: &mark_path, stop, free: &free_now, margin: entry_margin(), on_bytes: &on_bytes };
-            if let Err(x) = stream::extract_big(&big) {
-                if stop.load(Relaxed) {
-                    return Err(Fail::Stopped { msg: String::new(), done: done_count(cut_at), total });
-                }
-                return Err(Fail::Failed { msg: x.0, done: Some((done_count(cut_at), total)), interrupted: false });
-            }
-            out_bytes += e0.size;
-            let x = if below(e0.lho) > 0 { e0.lho } else { 0 };
-            progress.write(Phase::Cutting, x)?;
-            let cut = seal(&fh, x, remaining(x), &comment).and_then(|_| progress.write(Phase::Sealed, x));
-            if let Err(e) = cut {
-                return Err(Fail::Failed { msg: e.0, done: Some((done_count(cut_at), total)), interrupted: true });
-            }
-            cut_at = x;
-            fh = reopen(fh, archive)?;
-            remove_retry(&mark_path)?;
-            crash_point("stream-sealed", None);
-            (o.on_progress)(&Status { done: done_count(cut_at), total, out_bytes, total_out, archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0), free: fsx::volume(out).free, name: &e0.name });
-            i += 1;
-            continue;
+            });
         }
-        let mut batch: Vec<&Entry> = Vec::new();
-        let (mut span, mut need) = (0u64, entry_margin());
-        while i + batch.len() < todo.len() {
-            let e = todo[i + batch.len()];
-            let add = if e.is_dir { 0 } else { e.size } + if keep.contains(&e.name) { e.span_end - e.lho } else { 0 };
-            if need + add > free {
-                if batch.is_empty() {
-                    let msg = format!(
-                        "not enough free space for \"{}\": it needs {} with {} spare, and {} is free",
-                        e.name,
-                        human_bytes(add + entry_margin()),
-                        human_bytes(entry_margin()),
-                        human_bytes(free)
-                    );
+        drop(res_tx);
+        let job_tx = job_tx;
+        let mut budget = 0u64;
+        let mut measured: Option<std::time::Instant> = None;
+        let mut blocked = false;
+        let (mut window, mut win_for) = (0usize, usize::MAX);
+        loop {
+            if stop.load(Relaxed) {
+                stopped = true;
+            }
+            let mut k = i;
+            while k < n && state[k] == Slot::Done {
+                k += 1;
+            }
+            if k > i {
+                let span: u64 = todo[i..k].iter().map(|e| e.span_end - e.lho).sum();
+                if k == n || live.is_empty() || blocked || should_cut(span, k - i, tail_after[k - 1], &lim) {
+                    for e in &todo[i..k] {
+                        if keep.contains(&e.name) {
+                            let kf = keep_file.as_ref().expect("keep file is open while entries are kept");
+                            let len = e.span_end - e.lho;
+                            copy_range(&fh, e.lho, len, kf, keep_pos)?;
+                            kf.sync_all()?;
+                            keep_pos += len;
+                            crash_point("kept-copied", None);
+                        }
+                        out_bytes += e.size;
+                    }
+                    let lowest = todo[k - 1].lho;
+                    let x = if below(lowest) > 0 { lowest } else { 0 };
+                    prof::time(prof::RECORD, || progress.write(Phase::Cutting, x))?;
+                    crash_point("cutting-recorded", None);
+                    let cut = prof::time(prof::SEAL, || seal(&fh, x, remaining(x), &comment)).and_then(|_| prof::time(prof::RECORD, || progress.write(Phase::Sealed, x)));
+                    if let Err(e) = cut {
+                        return Err(Fail::Failed { msg: e.0, done: Some((done_count(cut_at), total)), interrupted: true });
+                    }
+                    cut_at = x;
+                    prof::time(prof::REOPEN, || refresh(&mut fh, archive))?;
+                    crash_point("sealed-recorded", Some(archive));
+                    for s in &mut state[i..k] {
+                        *s = Slot::Cut;
+                    }
+                    done_beyond -= k - i;
+                    i = k;
+                    measured = None;
+                    shown(done_beyond, cut_at, out_bytes, &state, &live, &fh, &last);
+                }
+            }
+            if i >= n {
+                return Ok(());
+            }
+            if (failed.is_some() || stopped) && live.is_empty() {
+                return Ok(());
+            }
+            if measured.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(200)) {
+                let free = prof::time(prof::FREE, || fsx::volume(out).free);
+                let outstanding: u64 = live.iter().map(|&k| todo[k].size.saturating_sub(written[k].load(Relaxed))).sum();
+                budget = free.saturating_sub(margin + outstanding);
+                measured = Some(std::time::Instant::now());
+            }
+            if win_for != i {
+                let (mut span, mut j) = (0u64, i);
+                while j < n {
+                    span += todo[j].span_end - todo[j].lho;
+                    j += 1;
+                    if should_cut(span, j - i, tail_after[j - 1], &lim) {
+                        break;
+                    }
+                }
+                window = j.max(i + lim.batch_count);
+                win_for = i;
+            }
+            blocked = false;
+            while failed.is_none() && !stopped && live.len() < threads {
+                while next < n && state[next] != Slot::Waiting {
+                    next += 1;
+                }
+                if next >= n || next >= window {
+                    break;
+                }
+                while slow < n && state[by_cost[slow]] != Slot::Waiting {
+                    slow += 1;
+                }
+                let need = |k: usize| if todo[k].is_dir { 0 } else { todo[k].size } + if keep.contains(&todo[k].name) { todo[k].span_end - todo[k].lho } else { 0 };
+                let pick = match by_cost.get(slow) {
+                    Some(&s) if s != next && s < window && cost[s].saturating_mul(threads as u64) > left_cost && need(s) <= budget => s,
+                    _ => next,
+                };
+                if need(pick) > budget {
+                    blocked = true;
+                    break;
+                }
+                budget -= need(pick);
+                left_cost -= cost[pick];
+                state[pick] = Slot::Running;
+                live.push(pick);
+                if job_tx.send((pick, pick != next)).is_err() {
+                    return Err(err("the extract workers stopped").into());
+                }
+            }
+            if live.is_empty() {
+                let e0 = todo[i];
+                let free = prof::time(prof::FREE, || fsx::volume(out).free);
+                let marked = stream::load_mark(&mark_path).is_some_and(|m| m.lho == e0.lho);
+                if !(marked || (can_free && stream::streamable(e0) && !keep.contains(&e0.name) && e0.size + margin > free)) {
+                    let add = e0.size + if keep.contains(&e0.name) { e0.span_end - e0.lho } else { 0 };
+                    let msg = format!("not enough free space for \"{}\": it needs {} with {} spare, and {} is free", e0.name, human_bytes(add + margin), human_bytes(margin), human_bytes(free));
                     return Err(Fail::Stopped { msg, done: done_count(cut_at), total });
                 }
-                break;
-            }
-            batch.push(e);
-            span += e.span_end - e.lho;
-            need += add;
-            if should_cut(span, batch.len(), tail_after[i + batch.len() - 1], &lim) {
-                break;
-            }
-        }
-        for _ in &batch {
-            observe_archive(archive);
-        }
-        let slowest = std::sync::atomic::AtomicU64::new(0);
-        let live = std::sync::atomic::AtomicU64::new(0);
-        let live_n = std::sync::atomic::AtomicUsize::new(0);
-        let first = batch.first().map(|e| e.name.as_str()).unwrap_or("");
-        let results: Vec<Res> = std::thread::scope(|sc| {
-            let (tx, rx) = std::sync::mpsc::channel::<Vec<Res>>();
-            let (pool, batch, slowest, live, live_n) = (&pool, &batch, &slowest, &live, &live_n);
-            sc.spawn(move || {
-                let r = prof::time(prof::BATCH, || pool.install(|| {
-                    batch
-                        .par_iter()
-                        .map_init(
-                            || (File::open(archive), Scratch::default()),
-                            |(f, s), e| {
-                                if stop.load(Relaxed) {
-                                    return Res::Skipped;
-                                }
-                                let f = match f.as_ref() {
-                                    Ok(f) => f,
-                                    Err(x) => return Res::Err(err(format!("cannot read the archive ({x})"))),
-                                };
-                                let t0 = std::time::Instant::now();
-                                let r = match extract_one(f, s, e, out, live) {
-                                    Ok(()) => {
-                                        live_n.fetch_add(1, Relaxed);
-                                        Res::Ok
-                                    }
-                                    Err(x) => Res::Err(x),
-                                };
-                                slowest.fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
-                                r
-                            },
-                        )
-                        .collect()
-                }));
-                let _ = tx.send(r);
-            });
-            loop {
-                match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                    Ok(r) => break r,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (o.on_progress)(&Status {
-                        done: (done_count(cut_at) + live_n.load(Relaxed)).min(total),
-                        total,
-                        out_bytes: out_bytes + live.load(Relaxed),
-                        total_out,
-                        archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0),
-                        free: fsx::volume(out).free,
-                        name: first,
-                    }),
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Vec::new(),
+                if !marked && stream::need(e0, 0) + margin > free {
+                    let msg = format!("not enough free space for \"{}\": even freed as it is written it needs {}, and {} is free", e0.name, human_bytes(stream::need(e0, 0) + margin), human_bytes(free));
+                    return Err(Fail::Stopped { msg, done: done_count(cut_at), total });
                 }
-            }
-        });
-        prof::add(prof::SLOWEST, std::time::Duration::from_nanos(slowest.load(Relaxed)));
-        let good = results.iter().take_while(|r| matches!(r, Res::Ok)).count();
-        for (k, e) in batch.iter().enumerate().skip(good) {
-            if matches!(results[k], Res::Ok) && !e.is_dir {
-                if let Ok(t) = target_path(out, e) {
-                    let _ = remove_retry(&t);
+                if !sparse {
+                    stream::make_sparse(&fh)?;
+                    sparse = true;
                 }
+                observe_archive(archive);
+                let target = target_path(out, e0)?;
+                let part = part_path(&target);
+                let base = out_bytes;
+                let done_now = done_count(cut_at);
+                let free_now = || fsx::volume(out).free;
+                let archive_len = fh.metadata().map(|m| m.len()).unwrap_or(0);
+                let seen = std::cell::Cell::new((0u64, fsx::volume(out).free));
+                let on_bytes = |n: u64| {
+                    let (at, mut free) = seen.get();
+                    if n >= at + (256 << 20) {
+                        free = fsx::volume(out).free;
+                        seen.set((n, free));
+                    }
+                    (o.on_progress)(&Status { done: done_now, total, out_bytes: base + n, total_out, archive_len, free, name: &e0.name });
+                };
+                let big = stream::Big { archive: &fh, entry: e0, target: &target, part: &part, mark_path: &mark_path, stop, free: &free_now, margin, on_bytes: &on_bytes };
+                if let Err(x) = stream::extract_big(&big) {
+                    if stop.load(Relaxed) {
+                        return Err(Fail::Stopped { msg: String::new(), done: done_count(cut_at), total });
+                    }
+                    return Err(Fail::Failed { msg: x.0, done: Some((done_count(cut_at), total)), interrupted: false });
+                }
+                out_bytes += e0.size;
+                let x = if below(e0.lho) > 0 { e0.lho } else { 0 };
+                progress.write(Phase::Cutting, x)?;
+                let cut = seal(&fh, x, remaining(x), &comment).and_then(|_| progress.write(Phase::Sealed, x));
+                if let Err(e) = cut {
+                    return Err(Fail::Failed { msg: e.0, done: Some((done_count(cut_at), total)), interrupted: true });
+                }
+                cut_at = x;
+                refresh(&mut fh, archive)?;
+                remove_retry(&mark_path)?;
+                crash_point("stream-sealed", None);
+                state[i] = Slot::Cut;
+                left_cost -= cost[i];
+                i += 1;
+                measured = None;
+                (o.on_progress)(&Status { done: done_count(cut_at), total, out_bytes, total_out, archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0), free: fsx::volume(out).free, name: &e0.name });
+                continue;
+            }
+            match res_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok((k, r)) => {
+                    observe_archive(archive);
+                    live.retain(|&x| x != k);
+                    match r {
+                        Res::Ok => {
+                            state[k] = Slot::Done;
+                            done_beyond += 1;
+                            last = todo[k].name.clone();
+                        }
+                        Res::Err(x) => {
+                            state[k] = Slot::Failed;
+                            failed.get_or_insert(x);
+                        }
+                        Res::Skipped => {
+                            state[k] = Slot::Failed;
+                            stopped = true;
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => shown(done_beyond, cut_at, out_bytes, &state, &live, &fh, todo[i].name.as_str()),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(err("the extract workers stopped").into()),
             }
         }
-        for e in &batch[..good] {
-            if keep.contains(&e.name) {
-                let kf = keep_file.as_ref().expect("keep file is open while entries are kept");
-                let len = e.span_end - e.lho;
-                copy_range(&fh, e.lho, len, kf, keep_pos)?;
-                kf.sync_all()?;
-                keep_pos += len;
-                crash_point("kept-copied", None);
+    });
+    for (k, e) in todo.iter().enumerate().skip(i) {
+        if state[k] == Slot::Done && !e.is_dir {
+            if let Ok(t) = target_path(out, e) {
+                let _ = remove_retry(&t);
             }
-            out_bytes += e.size;
         }
-        if good > 0 {
-            let lowest = batch[good - 1].lho;
-            let x = if below(lowest) > 0 { lowest } else { 0 };
-            prof::time(prof::RECORD, || progress.write(Phase::Cutting, x))?;
-            crash_point("cutting-recorded", None);
-            let cut = prof::time(prof::SEAL, || seal(&fh, x, remaining(x), &comment)).and_then(|_| prof::time(prof::RECORD, || progress.write(Phase::Sealed, x)));
-            if let Err(e) = cut {
-                return Err(Fail::Failed { msg: e.0, done: Some((done_count(cut_at), total)), interrupted: true });
-            }
-            cut_at = x;
-            fh = prof::time(prof::REOPEN, || reopen(fh, archive))?;
-            crash_point("sealed-recorded", Some(archive));
-        }
-        let name = batch.get(good.max(1) - 1).map(|e| e.name.as_str()).unwrap_or("");
-        (o.on_progress)(&Status {
-            done: done_count(cut_at),
-            total,
-            out_bytes,
-            total_out,
-            archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0),
-            free: fsx::volume(out).free,
-            name,
-        });
-        if good < batch.len() {
-            return Err(match &results[good] {
-                Res::Err(e) => Fail::Failed { msg: e.0.clone(), done: Some((done_count(cut_at), total)), interrupted: false },
-                _ => Fail::Stopped { msg: String::new(), done: done_count(cut_at), total },
-            });
-        }
-        i += batch.len();
+    }
+    outcome?;
+    if let Some(e) = failed {
+        return Err(Fail::Failed { msg: e.0, done: Some((done_count(cut_at), total)), interrupted: false });
+    }
+    if stopped && i < n {
+        return Err(Fail::Stopped { msg: String::new(), done: done_count(cut_at), total });
     }
     drop(fh);
     if let Some(kf) = keep_file {

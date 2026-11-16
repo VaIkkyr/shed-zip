@@ -427,7 +427,7 @@ pub fn format_plan(r: &Report) -> String {
     l.push(String::new());
     l.push("Checks".into());
     let kinds: [(&str, &str); 8] = [
-        ("method", "every file is stored, deflate or zstd"),
+        ("method", "every file uses a method S-Zip reads"),
         ("encrypted", "nothing is encrypted"),
         ("name", "every name is a safe Windows path"),
         ("collision", "no two entries land on the same path"),

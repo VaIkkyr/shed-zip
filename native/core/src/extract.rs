@@ -107,6 +107,7 @@ pub fn test(archive: &Path, o: &Opened, threads: usize, progress: &Progress, sto
     let found: Vec<String> = pool(threads)?.install(|| {
         files
             .par_iter()
+            .with_max_len(1)
             .map_init(
                 || (File::open(archive), Scratch::default()),
                 |(file, buf), e| {
@@ -237,9 +238,11 @@ pub fn extract_to(archive: &Path, o: &Opened, out: &Path, threads: usize, progre
         fs::create_dir_all(d)?;
     }
     let files = biggest_first(o.index.entries.iter().filter(|e| !e.is_dir));
+    let total: u64 = files.iter().map(|e| e.size).sum();
     let failures: Vec<String> = pool(threads)?.install(|| {
         files
             .par_iter()
+            .with_max_len(1)
             .map_init(
                 || (File::open(archive), Scratch::default()),
                 |(file, buf), e| {
@@ -251,6 +254,7 @@ pub fn extract_to(archive: &Path, o: &Opened, out: &Path, threads: usize, progre
                         Err(x) => return Some(format!("{}: cannot read the archive ({x})", e.name)),
                     };
                     let target = join(out, &e.parts);
+                    let _boost = (e.size as u128 * threads as u128 > total as u128 && std::ptr::eq(*e, files[0])).then(crate::fsx::Urgent::now);
                     let result = (|| -> Result<()> {
                         let t0 = std::time::Instant::now();
                         let mut w = create_file(&target)?;
