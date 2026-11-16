@@ -52,7 +52,7 @@ not by S-Zip.
 | Archive | S-Zip | S-Zip, freeing space | The other tool |
 |---|---|---|---|
 | zip | 1.8 s | 1.8 s | 11.0 s |
-| 7z | 6.7 s | 8.2 s | 5.5 s |
+| 7z | 5.3 s | 5.8 s | 5.2 s |
 | rar | 7.4 s | 8.4 s | 7.8 s (RAR's own) |
 
 **20,000 small files, 313 MB**
@@ -60,13 +60,18 @@ not by S-Zip.
 | Archive | S-Zip | S-Zip, freeing space | The other tool |
 |---|---|---|---|
 | zip | 2.2 s | 4.3 s | 12.3 s |
-| 7z | 3.3 s | 11.1 s | 11.8 s |
+| 7z | 3.1 s | 11.3 s | 11.9 s |
 | rar | 2.5 s | 3.7 s | 14.0 s (RAR's own) |
 
 Windows' own PowerShell unzip took 7.7 s and 52.0 s for the two zip files.
 
-Where S-Zip is not ahead yet: 7z files of big game data. That is being worked
-on.
+7z files of big game data come out about level with the other tool; everything
+else is faster.
+
+Some archives are slow in every tool. A 7z packed with the older LZMA method
+unpacks on one core only (about 40 MB/s here), one packed with PPMd at about
+4 MB/s. A nearly full SSD is also slower: the drive above wrote 860 MB/s with
+69 GB free, but only 142 MB/s with 15 GB free.
 
 ## Install
 

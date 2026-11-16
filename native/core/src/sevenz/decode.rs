@@ -151,12 +151,13 @@ fn decoder<'a>(c: &Coder, mut inputs: Vec<Box<dyn Read + 'a>>, size: u64, thread
         ID_AES => Box::new(super::aes::AesReader::new(input, p, password.ok_or_else(|| bad(crate::rar::NEEDS_PASSWORD))?)?),
         ID_LZMA => {
             let dict = u32::from_le_bytes(p[1..5].try_into().unwrap());
-            Box::new(lzma_rust2::LzmaReader::new_with_props(input, size, p[0], dict, None).map_err(bad)?)
+            let _ = dict;
+            Box::new(super::sdk::SdkReader::lzma(input, &p[..5], size)?)
         }
         ID_LZMA2 => {
             let dict = lzma2_dict(p).map_err(bad)?;
-            let _ = threads;
-            Box::new(lzma_rust2::Lzma2Reader::new(input, dict, None))
+            let _ = (threads, dict);
+            Box::new(super::sdk::SdkReader::lzma2(input, p[0], size)?)
         }
         ID_PPMD => {
             let mem = u32::from_le_bytes(p[1..5].try_into().unwrap());
@@ -320,8 +321,8 @@ fn parallel_lzma2<'a>(cx: &Ctx<'a>, f: &Folder, c: &Coder, first_in: usize) -> i
     if workers < 2 {
         return Ok(None);
     }
-    let dict = lzma2_dict(&c.props).map_err(bad)?;
-    Ok(Some(Box::new(ParLzma2::start(cx.path.to_path_buf(), pieces, dict, workers as usize))))
+    lzma2_dict(&c.props).map_err(bad)?;
+    Ok(Some(Box::new(ParLzma2::start(cx.path.to_path_buf(), pieces, c.props[0], workers as usize))))
 }
 
 use std::collections::BTreeMap;
@@ -343,7 +344,7 @@ pub struct ParLzma2 {
 }
 
 impl ParLzma2 {
-    fn start(path: std::path::PathBuf, pieces: Vec<Piece>, dict: u32, workers: usize) -> Self {
+    fn start(path: std::path::PathBuf, pieces: Vec<Piece>, prop: u8, workers: usize) -> Self {
         let shared = Arc::new((Mutex::new(Shared { done: BTreeMap::new(), next_out: 0 }), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let taken = Arc::new(AtomicUsize::new(0));
@@ -372,7 +373,7 @@ impl ParLzma2 {
                         }
                         let p = pieces[i];
                         let result = match &file {
-                            Ok(file) => decode_piece(&**file, p, dict),
+                            Ok(file) => decode_piece(&**file, p, prop),
                             Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
                         };
                         let (m, cv) = &*shared;
@@ -386,9 +387,9 @@ impl ParLzma2 {
     }
 }
 
-fn decode_piece(file: &dyn crate::index::At, p: Piece, dict: u32) -> io::Result<Vec<u8>> {
-    let mut input = BufReader::with_capacity(1 << 20, RangeReader::new(file, p.start, p.len)).chain(&[0u8][..]);
-    let mut r = lzma_rust2::Lzma2Reader::new(&mut input, dict, None);
+fn decode_piece(file: &dyn crate::index::At, p: Piece, prop: u8) -> io::Result<Vec<u8>> {
+    let input = RangeReader::new(file, p.start, p.len);
+    let mut r = super::sdk::SdkReader::lzma2(input, prop, p.unpacked)?;
     let mut out = vec![0u8; p.unpacked as usize];
     r.read_exact(&mut out)?;
     Ok(out)

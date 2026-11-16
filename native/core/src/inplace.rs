@@ -227,6 +227,7 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, o: &Options, resume
         }
     }
     let mut out_bytes: u64 = entries.iter().filter(|e| e.lho >= cut_at).map(|e| e.size).sum();
+    fsx::prepare_guard(out);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads.max(1)).build().map_err(|e| err(e.to_string()))?;
     let stop = o.stop;
     let mark_path = jp.dir.join(stream::MARK_FILE);

@@ -755,6 +755,7 @@ fn run(archive: &Path, out: &Path, jp: &Paths, state: State, opt: &Options<Plan>
         }
     }
     let mut out_bytes: u64 = o.folder_items[next..].iter().flatten().map(|i| h.items[*i].size).sum();
+    fsx::prepare_guard(out);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(opt.threads.max(1)).build().map_err(|e| err(e.to_string()))?;
     let stop = opt.stop;
     (opt.on_progress)(&Status { done: done_count(cut_at), total, out_bytes, total_out, archive_len: fh.metadata().map(|m| m.len()).unwrap_or(0), free: fsx::volume(out).free, name: "" });
