@@ -1,5 +1,7 @@
 <h1>S-Zip <a href="https://www.buymeacoffee.com/Vaikyr"><img src=".github/coffee.svg" align="right" height="36" alt="Buy me a coffee"></a></h1>
 
+Please note that I have lost my job due to AI and I will not be able to continue my work on s-zip for the time being, until I find a new job. 
+
 **Unzip a 100 GB game on a drive with 20 GB free.**
 
 Normally, to unzip something you need room for the archive *and* everything
